@@ -26,6 +26,9 @@ pub struct Mcp {
     session: String,
     /// The agent on the other end, as its client names itself (claude-code, codex-mcp-client...).
     client_name: Mutex<Option<String>>,
+    /// The person the server says this session acts as (`/me`), asked once it answers: a host that
+    /// sets neither AVP_PERSON nor USER still takes back its own tasks (30/11, "not yours (someone)").
+    person: Mutex<Option<String>>,
     /// The behaviour journal, one JSON line per session start, tool call and session end:
     /// whether agents reach for AVP on their own, in what order, and where they fail.
     /// $AVP_MCP_LOG (empty: off), default ~/.local/state/avp/mcp.jsonl.
@@ -437,7 +440,7 @@ impl Mcp {
                 .map(|d| d.join("avp/mcp.jsonl")),
         };
         let session = std::env::var("AVP_SESSION").unwrap_or_else(|_| new_id("s"));
-        Self { dir: Mutex::new(dir.to_path_buf()), client, session, client_name: Mutex::new(None), journal, slots: Mutex::default(), started_in: dir.to_path_buf(), opening: Mutex::default() }
+        Self { dir: Mutex::new(dir.to_path_buf()), client, session, client_name: Mutex::new(None), person: Mutex::default(), journal, slots: Mutex::default(), started_in: dir.to_path_buf(), opening: Mutex::default() }
     }
 
     /// The folder's slot, made on first use.
@@ -684,21 +687,38 @@ impl Mcp {
         s.task = Some(task.id.clone());
         s.base = Some((task.base_position, task.base_tree.clone()));
         self.slot(&dir).taken.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        // A stacked task stands on the tree of the task under it, not on a position.
-        let tree: Tree = match &task.on {
-            Some(_) => self.client.get(&format!("/repos/{repo}/tasks/{}/tree", task.id))?,
-            None => self.client.get(&format!("/repos/{repo}/tree/{}", task.base_position))?,
+        // The folder is laid out after the task exists: a layout that fails drops the task, or it
+        // stays open with nobody in it and the agent opens the same goal again (30/11, 19 doubles).
+        let laid = (|| -> Result<(Tree, Vec<PathBuf>, usize)> {
+            // A stacked task stands on the tree of the task under it, not on a position.
+            let tree: Tree = match &task.on {
+                Some(_) => self.client.get(&format!("/repos/{repo}/tasks/{}/tree", task.id))?,
+                None => self.client.get(&format!("/repos/{repo}/tree/{}", task.base_position))?,
+            };
+            if dir.starts_with(&base) || in_place.is_some() {
+                view::reset(&dir, &tree, &mut s)?;
+            }
+            // Files the agent's checkout or another view already holds are copied, not downloaded.
+            let mut seeds: Vec<PathBuf> = vec![self.started_in.clone()];
+            seeds.extend(std::fs::read_dir(&base).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| *p != dir && view::load(p).is_ok_and(|v| v.repo == repo)));
+            if in_place.is_some() {
+                seeds.extend(crate::checkout::worktrees(&dir));
+            }
+            let n = view::lay_out(&self.client, &tree, &dir, &mut s, &seeds)?;
+            Ok((tree, seeds, n))
+        })();
+        let (tree, seeds, n) = match laid {
+            Ok(l) => l,
+            Err(e) => {
+                let dropped = self.client.post::<Value>(&format!("/repos/{repo}/tasks/{}/abandon", task.id), &json!({})).is_ok();
+                let mut v = view::load(&dir).unwrap_or_default();
+                if v.task.as_deref() == Some(task.id.as_str()) {
+                    v.task = None;
+                    let _ = view::save(&dir, &v);
+                }
+                return Err(e.context(if dropped { format!("task {} could not be laid out in {}: it was dropped, avp_open again", task.id, dir.display()) } else { format!("task {} could not be laid out in {}: avp_abandon it", task.id, dir.display()) }));
+            }
         };
-        if dir.starts_with(&base) || in_place.is_some() {
-            view::reset(&dir, &tree, &mut s)?;
-        }
-        // Files the agent's checkout or another view already holds are copied, not downloaded.
-        let mut seeds: Vec<PathBuf> = vec![self.started_in.clone()];
-        seeds.extend(std::fs::read_dir(&base).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| *p != dir && view::load(p).is_ok_and(|v| v.repo == repo)));
-        if in_place.is_some() {
-            seeds.extend(crate::checkout::worktrees(&dir));
-        }
-        let n = view::lay_out(&self.client, &tree, &dir, &mut s, &seeds)?;
         // The install of a folder whose lockfiles are the same, cloned: the install has nothing to do.
         let deps = view::reuse_deps(&tree, &dir, &seeds);
         if in_place.is_some() {
@@ -1198,8 +1218,20 @@ impl Mcp {
         }
     }
 
+    /// AVP_PERSON, else the person the server knows this session as, else USER, else "someone".
+    fn person(&self) -> String {
+        if let Some(p) = std::env::var("AVP_PERSON").ok().filter(|p| !p.trim().is_empty()) {
+            return p;
+        }
+        let mut known = self.person.lock().unwrap_or_else(|e| e.into_inner());
+        if known.is_none() {
+            *known = self.client.get::<Value>("/me").ok().and_then(|m| m["person"].as_str().filter(|p| !p.trim().is_empty()).map(String::from));
+        }
+        known.clone().or_else(|| std::env::var("USER").ok()).unwrap_or_else(|| "someone".into())
+    }
+
     fn actor(&self) -> Actor {
-        Actor { person: std::env::var("AVP_PERSON").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "someone".into()), agent: std::env::var("AVP_AGENT").ok().or_else(|| self.client_name.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(agent_of)).unwrap_or_else(|| "mcp".into()), session: self.session.clone() }
+        Actor { person: self.person(), agent: std::env::var("AVP_AGENT").ok().or_else(|| self.client_name.lock().unwrap_or_else(|e| e.into_inner()).as_deref().map(agent_of)).unwrap_or_else(|| "mcp".into()), session: self.session.clone() }
     }
 
     fn transcript(&self, args: &Value) -> Option<String> {
