@@ -593,7 +593,7 @@ pub fn import_pr(client: &Client, dir: &Path, repo: &str, number: u64, remote: &
     // The task first: it fixes the base position; then the git commit of exactly that position.
     let r: Repo = client.get(&format!("/repos/{repo}"))?;
     let actor = Actor {
-        person: std::env::var("AVP_PERSON").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "someone".into()),
+        person: crate::client::person(&client),
         agent: format!("pr-{number}"),
         session: new_id("s"),
     };

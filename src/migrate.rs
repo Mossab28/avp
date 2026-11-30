@@ -501,7 +501,7 @@ fn land(client: &Client, repo: &Repo, r: &mut Report, text: &str, on_line: Optio
         // Opened for an avp.toml changed since: it would wait for good.
         let _: Result<serde_json::Value> = client.post(&format!("/repos/{}/tasks/{old}/abandon", repo.id), &json!({}));
     }
-    let person = std::env::var("AVP_PERSON").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "someone".into());
+    let person = crate::client::person(&client);
     let t = match earlier {
         Some(t) => t,
         None => {

@@ -838,8 +838,9 @@ enum SecretCmd {
     },
 }
 
-fn actor() -> Actor {
-    let person = std::env::var("AVP_PERSON").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "someone".into());
+/// Who acts: `avp::client::person`, from the server this command talks to.
+fn actor(client: &Client) -> Actor {
+    let person = avp::client::person(client);
     // An agent that runs the CLI from its shell is named by what its runtime leaves in the
     // environment: Codex marks every shell it starts with CODEX_* (its home, its npm install),
     // the others with a variable of their own (in their source, October 2026), then AI_AGENT,
@@ -1106,7 +1107,7 @@ fn typed(what: &str) -> Result<String> {
 fn word(client: &Client, repo: &str, task: &str, approved: bool, reason: &str) -> Result<Approval> {
     use std::io::IsTerminal;
     let path = format!("/repos/{repo}/tasks/{task}/approve");
-    let mut body = serde_json::json!({ "person": actor().person, "approved": approved, "reason": reason });
+    let mut body = serde_json::json!({ "person": actor(&client).person, "approved": approved, "reason": reason });
     // AVP Cloud signs in with passwords (`/auth` says so); a team server takes the word as before.
     if client.get::<serde_json::Value>("/auth").is_ok_and(|w| w["password"] == true) {
         let page = format!("{}/r/{repo}/tasks/{task}", client.site());
@@ -1570,7 +1571,7 @@ fn run() -> Result<()> {
                     state.repo = r;
                 }
                 anyhow::ensure!(!state.repo.is_empty(), "no repo: pass --repo, or run in a view");
-                let said = offline::open(&client.base, &dir, &mut state, goal, scope, actor(), std::env::var("AVP_TRANSCRIPT").ok())?;
+                let said = offline::open(&client.base, &dir, &mut state, goal, scope, actor(&client), std::env::var("AVP_TRANSCRIPT").ok())?;
                 offline_said(json, serde_json::json!({ "offline": true, "task": state.task, "base": state.base.as_ref().map(|b| b.0) }), &said);
                 return Ok(());
             }
@@ -1593,31 +1594,36 @@ fn run() -> Result<()> {
             let on = on.map(|o| o.trim().to_string()).filter(|o| !o.is_empty());
             anyhow::ensure!(on.iter().all(|o| o.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')), "--on takes a task id, or the start of one (`avp tasks`)");
             let at = on.as_ref().map(|o| format!("?on={o}")).unwrap_or_default();
-            let opened: avp::blame::Opened = client.post(&format!("/repos/{}/tasks{at}", state.repo), &OpenTask { goal, actor: actor(), scope, transcript: std::env::var("AVP_TRANSCRIPT").ok() })?;
+            let opened: avp::blame::Opened = client.post(&format!("/repos/{}/tasks{at}", state.repo), &OpenTask { goal, actor: actor(&client), scope, transcript: std::env::var("AVP_TRANSCRIPT").ok() })?;
             let task = &opened.task;
             state.task = Some(task.id.clone());
             state.base = Some((task.base_position, task.base_tree.clone()));
             if fresh {
                 state.known.clear();
             }
-            // A stacked task stands on the tree of the task under it, not on a position.
-            let tree: Tree = match &task.on {
-                Some(_) => client.get(&format!("/repos/{}/tasks/{}/tree", state.repo, task.id))?,
-                None => client.get(&format!("/repos/{}/tree/{}", state.repo, task.base_position))?,
-            };
-            let stack = if task.on.is_some() { client.get::<TaskStatus>(&format!("/repos/{}/tasks/{}", state.repo, task.id))?.stack } else { None };
-            if in_place.is_some() {
-                view::reset(&dir, &tree, &mut state)?;
-            }
-            // Files the checkout this runs from, or another view of the repo, already holds are
-            // copied, not downloaded.
-            let mut seeds: Vec<PathBuf> = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())).into_iter().collect();
-            seeds.extend(std::fs::read_dir(avp::up::views()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| view::load(p).is_ok_and(|v| v.repo == state.repo)));
-            if in_place.is_some() {
-                seeds.extend(avp::checkout::worktrees(&dir));
-            }
-            seeds.retain(|s| *s != dir);
-            let n = view::lay_out(&client, &tree, &dir, &mut state, &seeds)?;
+            let task_id = task.id.clone();
+            let repo_id = state.repo.clone();
+            let (tree, stack, seeds, n) = avp::client::or_drop(&client, &repo_id, &task_id, || {
+                // A stacked task stands on the tree of the task under it, not on a position.
+                let tree: Tree = match &task.on {
+                    Some(_) => client.get(&format!("/repos/{}/tasks/{}/tree", state.repo, task.id))?,
+                    None => client.get(&format!("/repos/{}/tree/{}", state.repo, task.base_position))?,
+                };
+                let stack = if task.on.is_some() { client.get::<TaskStatus>(&format!("/repos/{}/tasks/{}", state.repo, task.id))?.stack } else { None };
+                if in_place.is_some() {
+                    view::reset(&dir, &tree, &mut state)?;
+                }
+                // Files the checkout this runs from, or another view of the repo, already holds are
+                // copied, not downloaded.
+                let mut seeds: Vec<PathBuf> = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).output().ok().filter(|o| o.status.success()).map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())).into_iter().collect();
+                seeds.extend(std::fs::read_dir(avp::up::views()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| view::load(p).is_ok_and(|v| v.repo == state.repo)));
+                if in_place.is_some() {
+                    seeds.extend(avp::checkout::worktrees(&dir));
+                }
+                seeds.retain(|s| *s != dir);
+                let n = view::lay_out(&client, &tree, &dir, &mut state, &seeds)?;
+                Ok((tree, stack, seeds, n))
+            })?;
             // The install of a folder whose lockfiles are the same, cloned: the install has nothing to do.
             let deps = view::reuse_deps(&tree, &dir, &seeds);
             if in_place.is_some() {
@@ -2361,7 +2367,7 @@ proven on this machine (the server proves it again when the land reaches it): {}
         }
         Cmd::Revert { position, repo } => {
             let r = repo_of(&dir, repo)?;
-            println!("{}", avp::history::revert(&client, &dir, &r, position, actor())?);
+            println!("{}", avp::history::revert(&client, &dir, &r, position, actor(&client))?);
         }
         Cmd::Bisect { check, good, bad, repo } => {
             let r = repo_of(&dir, repo)?;
@@ -2374,7 +2380,7 @@ proven on this machine (the server proves it again when the land reaches it): {}
             print(json, &p, avp::history::picked_text);
         }
         Cmd::Tag { name, position, delete, force, repo } => {
-            let (r, person) = (repo_of(&dir, repo)?, actor().person);
+            let (r, person) = (repo_of(&dir, repo)?, actor(&client).person);
             if delete {
                 let t: avp::db::Tag = client.post(&format!("/repos/{r}/tags/remove"), &serde_json::json!({ "name": name, "person": person }))?;
                 print(json, &t, |t| format!("tag {} deleted (it named position {}): the mirror deletes its git tag", t.name, t.position));
@@ -2524,7 +2530,7 @@ proven on this machine (the server proves it again when the land reaches it): {}
         Cmd::Secret { cmd: SecretCmd::Set { name, repo } } => {
             let repo = repo_of(&dir, repo)?;
             let value = secret_value(&name)?;
-            let set: avp::check::SecretInfo = client.post(&format!("/repos/{repo}/secrets/{name}"), &serde_json::json!({ "value": value, "person": actor().person }))?;
+            let set: avp::check::SecretInfo = client.post(&format!("/repos/{repo}/secrets/{name}"), &serde_json::json!({ "value": value, "person": actor(&client).person }))?;
             print(json, &set, |s| format!("{} kept, encrypted: a step gets it once avp.toml names it (`[check] secrets = [\"{}\"]`), its value masked in what AVP shows", s.name, s.name));
         }
         Cmd::Secret { cmd: SecretCmd::List { repo } } => {
@@ -2537,11 +2543,11 @@ proven on this machine (the server proves it again when the land reaches it): {}
             });
         }
         Cmd::Secret { cmd: SecretCmd::Rm { name, repo } } => {
-            let r: serde_json::Value = client.post(&format!("/repos/{}/secrets/{name}/remove", repo_of(&dir, repo)?), &serde_json::json!({ "person": actor().person }))?;
+            let r: serde_json::Value = client.post(&format!("/repos/{}/secrets/{name}/remove", repo_of(&dir, repo)?), &serde_json::json!({ "person": actor(&client).person }))?;
             print(json, &r, |_| format!("{name} forgotten: a step that names it goes red until it is set again"));
         }
         Cmd::Promote { env, position, force, repo } => {
-            let (a, r) = (actor(), repo_of(&dir, repo)?);
+            let (a, r) = (actor(&client), repo_of(&dir, repo)?);
             let position = position.map(|p| position_of(&client, &r, &p)).transpose()?;
             let e = client.promote(&r, &env, &serde_json::json!({ "position": position, "force": force, "person": a.person, "agent": a.agent }))?;
             match (&e.wanted, &e.deploy) {
@@ -2620,7 +2626,7 @@ proven on this machine (the server proves it again when the land reaches it): {}
             });
         }
         Cmd::Rollback { env, repo } => {
-            let (a, r) = (actor(), repo_of(&dir, repo)?);
+            let (a, r) = (actor(&client), repo_of(&dir, repo)?);
             let from = client.get::<Vec<Environment>>(&format!("/repos/{r}/envs"))?.into_iter().find(|e| e.name == env).map(|e| e.position).unwrap_or(-1);
             // Its own route, answered once the deploy is over, as a promotion's is.
             let e = client.promote(&r, &format!("{env}/rollback"), &serde_json::json!({ "person": a.person, "agent": a.agent }))?;

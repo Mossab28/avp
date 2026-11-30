@@ -239,7 +239,7 @@ pub fn guess_checks(top: &Path) -> Option<(String, Vec<String>)> {
 
 /// Lands `files` on the line as one task, from a folder of its own under the AVP home.
 fn land_files(client: &Client, repo: &Repo, goal: &str, files: &[(&str, &str)]) -> Result<std::result::Result<Landed, NotLanded>> {
-    let person = std::env::var("AVP_PERSON").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "someone".into());
+    let person = crate::client::person(&client);
     let actor = Actor { person: person.clone(), agent: "avp-up".into(), session: new_id("s") };
     let task: Task = client.post(&format!("/repos/{}/tasks", repo.id), &OpenTask { goal: goal.into(), actor, scope: vec![], transcript: None })?;
     let dir = home().join("views").join(&task.id);

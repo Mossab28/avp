@@ -172,6 +172,38 @@ fn refused(status: impl std::fmt::Display + Into<u16>, msg: String) -> anyhow::E
     }
 }
 
+/// Who acts: AVP_PERSON when it is set, else the person the server knows this client as (`/me`:
+/// a proxy's user, a token's person), else USER, else "someone". The server's answer is asked once
+/// per server and process. Every task, approval and take-back names its person through here, so a
+/// host that sets neither variable (an agent's MCP server) still owns what it opens (30/11/2026:
+/// "task … is gabriel's, not yours (someone)").
+pub fn person(client: &Client) -> String {
+    if let Some(p) = std::env::var("AVP_PERSON").ok().filter(|p| !p.trim().is_empty()) {
+        return p;
+    }
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some(p) = known.lock().unwrap_or_else(|e| e.into_inner()).get(&client.base) {
+        return p.clone();
+    }
+    // Not cached when the server does not answer: the next call asks again.
+    if let Some(p) = client.get::<serde_json::Value>("/me").ok().and_then(|m| m["person"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(String::from)) {
+        known.lock().unwrap_or_else(|e| e.into_inner()).insert(client.base.clone(), p.clone());
+        return p;
+    }
+    std::env::var("USER").ok().filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "someone".into())
+}
+
+/// What follows a task's opening on this machine (laying its folder out, reading its tree): when
+/// it fails, the task is dropped on the server, or it stays open with nobody in it and its agent
+/// opens the same goal again under a new id (30/11/2026: 19 doubles on one line).
+pub fn or_drop<T>(client: &Client, repo: &str, task: &str, after: impl FnOnce() -> Result<T>) -> Result<T> {
+    after().map_err(|e| match client.post::<serde_json::Value>(&format!("/repos/{repo}/tasks/{task}/abandon"), &serde_json::json!({})) {
+        Ok(_) => e.context(format!("task {task} could not be set up here, so it was dropped: open it again")),
+        Err(_) => e.context(format!("task {task} could not be set up here: abandon it")),
+    })
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub base: String,
