@@ -3,7 +3,7 @@
 //! bisected and reverted by a task AVP lands itself. Its rerun (`avp full`), and the suites
 //! `[[check.schedule]]` starts every day.
 
-use crate::check::{failed_files, failing_tests, is_test_file, read_config, shard_changed, shard_prints, CheckConfig, Part, Reuse, Schedule, Shard};
+use crate::check::{failed_files, failing_tests, read_config, retry_command, shard_changed, shard_prints, CheckConfig, Part, Reuse, Schedule, Shard};
 use crate::db::ShardResult;
 use crate::engine::{halve, Engine, LandOutcome};
 use crate::model::*;
@@ -27,12 +27,6 @@ static LINE_LOCK: Mutex<()> = Mutex::new(());
 /// an older position gives its turn to.
 static WAITING: Mutex<BTreeMap<String, BTreeSet<i64>>> = Mutex::new(BTreeMap::new());
 
-/// The retry of a red shard on the test files it names, `{files}` filled in. None when it names no
-/// test file: what failed is not a test, and the whole shard runs again.
-fn retry_command(retry: &str, named: &[String]) -> Option<String> {
-    let tests: Vec<&str> = named.iter().map(String::as_str).filter(|p| is_test_file(p)).collect();
-    (!tests.is_empty()).then(|| retry.replace("{files}", &tests.join(" ")))
-}
 
 
 
@@ -336,9 +330,17 @@ impl Engine {
 
     /// Finds the position that turned shard `shard` red at `red_at`, and reverts it. The batch is
     /// what landed since the newest position whose suite ran (or that AVP's last revert landed): one
-    /// position, it is that one; several, the shard runs on the positions in between, halving, down
-    /// to the first red one. A batch whose base is not known green runs the shard there first: red
-    /// there too, the red is older than the batch and nothing in it is to blame.
+    /// position, it is that one; several, the positions in between are probed, halving, down to the
+    /// first red one. A batch whose base is not known green is probed first: red there too, the red
+    /// is older than the batch and nothing in it is to blame.
+    ///
+    /// A probe runs the test files the red names, with the shard's `retry`, not the whole shard: a
+    /// shard cut by count (`ci daemon 3 6`) holds other files on each position, and a new test file
+    /// moves the failing one into it. Murmell, 30/11: 3200 broke engineMemory.guard, which shard 3
+    /// only ran from 3205 on, where a test file was added; the shard was green on 3203 and 3204, and
+    /// AVP took back 3205, innocent, then 3209. Without `retry`, or a red that names no test file,
+    /// the whole shard runs, as before. The blamed position is one a probe read red: when none
+    /// does, nothing is taken back, and `line.revert_failed` says so.
     fn revert_red(&self, repo: &str, red_at: i64, red_shard: &Shard, red: &Step, proof: &str) -> Result<()> {
         let (shard, red_proof) = (red_shard.name.as_str(), proof);
         let (head, below) = {
@@ -352,6 +354,10 @@ impl Engine {
         let reverts: BTreeSet<i64> = below.iter().filter_map(|e| e.reverted.as_ref().map(|r| r.by)).collect();
         let base = below.iter().find(|e| e.full.is_some() || reverts.contains(&e.position)).or(below.last()).ok_or_else(|| anyhow!("nothing below position {red_at} to compare it with"))?;
         let mut probes = Vec::new();
+        // The test files the red names: what each probe runs, when the shard says how (`retry`).
+        let red_tree = self.objects.get_tree(&self.db().line_at(repo, red_at)?.tree)?;
+        let tests: Vec<String> = failed_files(&red.output, &red_tree).into_iter().filter(|f| crate::check::is_test_file(f)).collect();
+        let focused = red_shard.retry.as_deref().is_some_and(|r| retry_command(r, &tests).is_some());
         // A base whose green on this shard is another position's (reused): the positions since
         // that one never ran it, and the red may be any of them. The bisection starts where the
         // shard is last known green by a run; unknown, the base is probed like any other.
@@ -360,16 +366,31 @@ impl Engine {
         let known = known.map(|r| self.db().line_at(repo, r.position)).transpose()?;
         let base = known.as_ref().unwrap_or(base);
         if (stood && known.is_none()) || !matches!(base.full, Some(Verdict::Green | Verdict::Flaky)) {
-            let r = self.shard_red(repo, base.position, red_shard)?;
+            let r = self.shard_red(repo, base.position, red_shard, &tests)?;
             probes.push(serde_json::json!({ "position": base.position, "red": r.is_some() }));
             anyhow::ensure!(r.is_none(), "shard {shard} is red on position {} too, before the positions it would blame: a person decides", base.position);
         }
         let mut failed = red.clone();
+        let mut read_red = BTreeSet::new();
         let culprit = halve(base.position, red_at, |mid| {
-            let r = self.shard_red(repo, mid, red_shard)?;
+            let r = self.shard_red(repo, mid, red_shard, &tests)?;
             probes.push(serde_json::json!({ "position": mid, "red": r.is_some() }));
+            if r.is_some() {
+                read_red.insert(mid);
+            }
             Ok(r.map(|step| failed = step).is_some())
         })?;
+        // The halving never probed the red position itself: the suite's red there may need the whole
+        // shard, or the rest of the batch. The failing tests run alone on it; green, no position
+        // reproduces the red by itself, and none is taken back.
+        if focused && culprit == red_at && !read_red.contains(&red_at) {
+            let r = self.shard_red(repo, red_at, red_shard, &tests)?;
+            probes.push(serde_json::json!({ "position": red_at, "red": r.is_some() }));
+            match r {
+                Some(step) => failed = step,
+                None => anyhow::bail!("no position of {}..={red_at} fails {} run alone: shard {shard} was red on the whole, nothing is taken back, a person decides", base.position + 1, tests.join(", ")),
+            }
+        }
         anyhow::ensure!(!self.by_avp(repo, culprit)?, "position {culprit}, AVP's own revert, turned shard {shard} red: a person decides");
         let entry = self.db().line_at(repo, culprit)?;
         let mut tests = failing_tests(&failed.output);
@@ -458,13 +479,25 @@ impl Engine {
     /// is never blamed for the machine. The shard of that name in the position's own avp.toml, as
     /// its suite ran it: a position that changed the command would otherwise blame every one before
     /// it. One without it is not red on it.
-    fn shard_red(&self, repo: &str, position: i64, shard: &Shard) -> Result<Option<Step>> {
+    /// `tests`: the test files the red named. With the shard's `retry`, only those of them the
+    /// position holds run (none: it cannot fail them, green); without, the whole shard.
+    fn shard_red(&self, repo: &str, position: i64, shard: &Shard, tests: &[String]) -> Result<Option<Step>> {
         let entry = self.db().line_at(repo, position)?;
         let tree = self.objects.get_tree(&entry.tree)?;
         let Some(shard) = read_config(&tree, &self.objects)?.check.shards().into_iter().find(|s| s.name == shard.name) else { return Ok(None) };
+        let run = match shard.retry.as_deref() {
+            Some(retry) if !tests.is_empty() => {
+                let here: Vec<String> = tests.iter().filter(|t| tree.contains_key(*t)).cloned().collect();
+                match retry_command(retry, &here) {
+                    Some(run) => run,
+                    None => return Ok(None),
+                }
+            }
+            _ => shard.whole(),
+        };
         let mut red = None;
         for _ in 0..2 {
-            let steps = self.prove(repo, &tree, &entry.tree, &format!("bisect-{position}"), &[], Some(&shard.whole()), Some(&Part::of_shard(&shard)), false)?;
+            let steps = self.prove(repo, &tree, &entry.tree, &format!("bisect-{position}"), &[], Some(&run), Some(&Part::of_shard(&shard)), false)?;
             match steps.into_iter().find(|s| s.exit != 0) {
                 Some(s) => red = Some(Step { name: shard.name.clone(), ..s }),
                 None => return Ok(None),

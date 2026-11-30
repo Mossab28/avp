@@ -1012,7 +1012,25 @@ impl Engine {
         };
         let timing = crate::check::take_timing(task_id, &tree_hash).map(|t| ProofTiming { total_s: started.elapsed().as_secs_f64(), ..t });
         anyhow::ensure!(!steps.iter().any(|s| s.exit == crate::check::CANCELLED), "cancelled: the task's files changed, a newer tree is being proven");
-        let red = steps.iter().any(|s| s.exit != 0);
+        let mut steps = steps;
+        // A red that is the line's, not the task's: every test it fails fails on the head without
+        // the task too. Said in its steps, and not counted against the task.
+        let head_red = if !speculative && conflicts.is_empty() && steps.iter().any(|s| s.exit != 0) {
+            self.red_on_base(&task, &tree, &steps).unwrap_or_else(|e| {
+                eprintln!("proof of {task_id}: the red was not compared with the head: {e:#}");
+                None
+            })
+        } else {
+            None
+        };
+        if let Some(already) = &head_red {
+            let said: String = already.iter().map(|(f, by)| format!("avp: {f} fails on the head of the line without this task too, broken by position {by}: not counted against this task\n")).collect();
+            for s in steps.iter_mut().filter(|s| s.exit != 0) {
+                s.name = format!("{} (red on the head too)", s.name);
+                s.output.insert_str(0, &said);
+            }
+        }
+        let red = head_red.is_none() && steps.iter().any(|s| s.exit != 0);
         let mut blamed = Vec::new();
         let mut waits = BTreeSet::new();
         if red {
@@ -1034,9 +1052,59 @@ impl Engine {
         db.insert_proof(&task.repo, &proof)?;
         // A speculative proof is the agent's business until it lands: no event for the others.
         if !speculative {
-            db.emit(&task.repo, "proof", Some(task_id), None, serde_json::json!({ "proof": proof.id, "verdict": verdict, "waits_for": waits }))?;
+            let mut data = serde_json::json!({ "proof": proof.id, "verdict": verdict, "waits_for": waits });
+            if let Some(already) = &head_red {
+                data["red_on_head"] = already.iter().map(|(f, by)| serde_json::json!({ "test": f, "broken_by": by })).collect();
+            }
+            db.emit(&task.repo, "proof", Some(task_id), None, data)?;
         }
         Ok(proof)
+    }
+
+    /// The test files a red proof fails, each with the position that broke it, when all of them fail
+    /// on the task's base too: every red step names test files, the line's red full suites since its
+    /// last green one named each of them (the oldest names the position, the one a bisection blamed
+    /// when it ran), and they run red on the base with the `retry` of the shard that named them.
+    /// None as soon as one of these is not so: the red is the task's. Murmell, 30/11: 3200 broke
+    /// engineMemory.guard, and the two fixes after it were each red on what the other fixed.
+    fn red_on_base(&self, task: &Task, tree: &Tree, steps: &[Step]) -> Result<Option<Vec<(String, i64)>>> {
+        let base = self.objects.get_tree(&task.base_tree)?;
+        let mut tests = BTreeSet::new();
+        for s in steps.iter().filter(|s| s.exit != 0) {
+            let named: Vec<String> = failed_files(&s.output, tree).into_iter().filter(|f| crate::check::is_test_file(f)).collect();
+            if named.is_empty() || s.exit == crate::check::CANCELLED {
+                return Ok(None);
+            }
+            tests.extend(named);
+        }
+        if tests.iter().any(|t| !base.contains_key(t) || base.get(t) != tree.get(t)) {
+            // A test the task adds or changes is its own.
+            return Ok(None);
+        }
+        let suites = {
+            let db = self.db();
+            let below = db.line(&task.repo, task.base_position, 1000)?;
+            let green = below.iter().find(|e| matches!(e.full, Some(Verdict::Green | Verdict::Flaky))).map_or(-1, |e| e.position);
+            db.red_suites_between(&task.repo, green, task.base_position)?
+        };
+        // Each test, with the oldest red suite that named it and the shard it was red in.
+        let mut by_shard: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut broken = Vec::new();
+        for t in &tests {
+            let Some((by, shard)) = suites.iter().find_map(|p| p.steps.iter().filter(|s| s.exit != 0).find(|s| failed_files(&s.output, &base).contains(t)).map(|s| (p.base_position, s.name.clone()))) else { return Ok(None) };
+            by_shard.entry(shard).or_default().push(t.clone());
+            broken.push((t.clone(), by));
+        }
+        let shards = read_config(&base, &self.objects)?.check.shards();
+        for (name, files) in &by_shard {
+            let Some(shard) = shards.iter().find(|s| s.name == *name) else { return Ok(None) };
+            let Some(run) = shard.retry.as_deref().and_then(|r| crate::check::retry_command(r, files)) else { return Ok(None) };
+            let ran = self.prove(&task.repo, &base, &task.base_tree, &format!("head-{}", task.id), &[], Some(&run), Some(&Part::of_shard(shard)), false)?;
+            if !ran.iter().any(|s| s.exit != 0 && s.exit != crate::check::CANCELLED) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(broken))
     }
 
     // ---- landing ----

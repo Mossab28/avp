@@ -2514,6 +2514,13 @@ pub fn is_code(path: &str) -> bool {
     Regex::new(r"\.(tsx?|jsx?|mjs|cjs|mts|cts|vue|svelte|py|rs|go)$").unwrap().is_match(path)
 }
 
+/// The retry of a red shard on the test files it names, `{files}` filled in. None when it names no
+/// test file: what failed is not a test, and the whole shard runs again.
+pub fn retry_command(retry: &str, named: &[String]) -> Option<String> {
+    let tests: Vec<&str> = named.iter().map(String::as_str).filter(|p| is_test_file(p)).collect();
+    (!tests.is_empty()).then(|| retry.replace("{files}", &tests.join(" ")))
+}
+
 /// Files a failing output names, skipping a runner's "passed" lines.
 pub fn failed_files(output: &str, known: &Tree) -> Vec<String> {
     // Colors first: a runner that colors its lines ("\x1b[32m✓\x1b[39m test/a.test.ts") hid the mark

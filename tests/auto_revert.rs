@@ -145,6 +145,66 @@ fn a_red_revert_is_not_reverted_again() {
     assert_eq!(e.head(&r).unwrap().position, 3);
 }
 
+/// The test a shard runs depends on how many files the tree holds, as a shard cut by count does
+/// (`ci daemon 3 6`): b.test.ts only reaches shard "unit" once four files are there. 2 breaks it, 4
+/// adds a test file that moves it into the shard. The probes run b.test.ts alone (the shard's
+/// `retry`), so 2 is taken back, not 4. Murmell, 30/11: 3200 broke the test, AVP took back 3205.
+#[test]
+fn the_probes_run_the_failing_tests_not_the_shard_whose_files_move() {
+    let (e, d) = engine();
+    let fail = "test ! -f broken.txt || { echo ' FAIL  b.test.ts > b > breaks'; exit 1; }";
+    let toml = format!(
+        "[[check.full_shards]]\nname = \"unit\"\nrun = \"if [ ! -f '{0}' ]; then touch '{0}'; while [ ! -f '{1}' ]; do sleep 0.05; done; fi; [ $(ls *.txt *.ts 2>/dev/null | wc -l) -lt 4 ] || {2}\"\nretry = \"{2} # {{files}}\"\n",
+        d.path.join("started").display(),
+        d.path.join("go").display(),
+        fail
+    );
+    let r = repo(&e, &toml);
+    let last = batch(&e, &r, &d.path, "b.test.ts", &["broken.txt", "three.txt", "four.test.ts"]);
+    assert_eq!(last, 4);
+    assert_eq!(full(&e, &r, 4), Verdict::Red);
+    until("the revert lands", || !events(&e, &r, "line.reverted").is_empty() || !events(&e, &r, "line.revert_failed").is_empty());
+    let said = events(&e, &r, "line.reverted");
+    assert_eq!(said.len(), 1, "{:?}", events(&e, &r, "line.revert_failed"));
+    assert_eq!(said[0]["position"].as_i64(), Some(2), "{said:?}");
+    let tree = e.tree_at(&r, 5).unwrap();
+    assert_eq!(tree.keys().map(String::as_str).collect::<Vec<_>>(), ["avp.toml", "b.test.ts", "four.test.ts", "three.txt"]);
+    assert!(entry(&e, &r, 4).unwrap().reverted.is_none(), "4 is innocent");
+}
+
+/// 2 broke b.test.ts (its full suite is red; nobody reverts it here). A task that lands after
+/// it, and touches nothing b.test.ts reads, fails it in its proof: the proof says the test fails
+/// on the head already, broken by 2, and the task lands.
+#[test]
+fn a_test_already_red_on_the_head_is_not_counted_against_a_task() {
+    let (e, d) = engine();
+    let armed = d.path.join("armed");
+    let fail = "test ! -f broken.txt || { echo ' FAIL  b.test.ts > b > breaks'; exit 1; }";
+    let toml = format!(
+        "[line]\nauto_revert = false\n\n[[check.steps]]\nname = \"tests\"\nrun = \"test ! -f '{0}' || {1}\"\n\n[[check.full_shards]]\nname = \"unit\"\nrun = \"{1}\"\nretry = \"{1} # {{files}}\"\n",
+        armed.display(),
+        fail
+    );
+    let r = repo(&e, &toml);
+    land(&e, &r, "b.test.ts");
+    assert_eq!(full(&e, &r, 1), Verdict::Green);
+    land(&e, &r, "broken.txt");
+    assert_eq!(full(&e, &r, 2), Verdict::Red);
+    std::fs::write(&armed, "").unwrap();
+    let actor = Actor { person: "ada".into(), agent: "codex".into(), session: String::new() };
+    let t = e.open_task(&r, OpenTask { goal: "write other.txt".into(), actor, scope: vec![], transcript: None }).unwrap();
+    e.write(&t.id, PutWrite { path: "other.txt".into(), kind: WriteKind::Put, blob: Some(e.objects.put(b"x\n").unwrap()), mode: 0o100644 }).unwrap();
+    let landed = match e.land(&t.id).unwrap() {
+        LandOutcome::Landed(l) => l,
+        LandOutcome::NotLanded(n) => panic!("{}: {:?}", n.reason, n.proof.map(|p| p.steps)),
+    };
+    assert_eq!(landed.position, 3);
+    let proof = e.db.lock().unwrap().proof(&landed.proof).unwrap().unwrap();
+    let step = proof.steps.iter().find(|s| s.exit != 0).expect("the red step stays in the proof");
+    assert_eq!(step.name, "tests (red on the head too)");
+    assert!(step.output.starts_with("avp: b.test.ts fails on the head of the line without this task too, broken by position 2: not counted against this task\n"), "{}", step.output);
+}
+
 /// A webhook on a port of its own that takes every post and hands its body to the receiver. Named
 /// by its URL in avp.toml: no variable of the process to set, which other tests read meanwhile.
 fn webhook() -> (String, mpsc::Receiver<serde_json::Value>) {

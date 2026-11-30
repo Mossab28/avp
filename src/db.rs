@@ -736,6 +736,14 @@ impl Db {
         Ok(suites.iter().find_map(|steps| serde_json::from_str::<Vec<Step>>(steps).ok()?.into_iter().find(|s| s.name == shard)))
     }
 
+    /// The red full suites of positions `after` (excluded) to `upto`, oldest position first: the
+    /// suites of the batches, and the red a bisection read on the position it blamed.
+    pub fn red_suites_between(&self, repo: &str, after: i64, upto: i64) -> Result<Vec<Proof>> {
+        let mut st = self.conn.prepare(&format!("SELECT {PROOF_COLS} FROM proofs WHERE repo = ?1 AND task IS NULL AND verdict = 'red' AND base_position > ?2 AND base_position <= ?3 ORDER BY base_position ASC, created_at ASC"))?;
+        let rows = st.query_map(params![repo, after, upto], proof_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A shard ran red on these prints: no green run stands for them any more.
     pub fn drop_shard_result(&self, repo: &str, shard: &str, what: &str, reads: &str) -> Result<()> {
         self.conn.execute("DELETE FROM shard_results WHERE repo = ?1 AND shard = ?2 AND what = ?3 AND reads = ?4", params![repo, shard, what, reads])?;
