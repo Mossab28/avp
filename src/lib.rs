@@ -17,6 +17,8 @@ pub mod migrate;
 pub mod model;
 pub mod objects;
 pub mod offline;
+pub mod registry;
+pub mod registry_cargo;
 pub mod repo_settings;
 pub mod seam;
 pub mod server;

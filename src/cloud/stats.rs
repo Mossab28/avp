@@ -21,6 +21,7 @@ pub(crate) fn routes() -> Router<Engine> {
         .route("/repos/{repo}/stats", get(stats_route))
         .route("/repos/{repo}/before", get(before).post(save_before))
         .route("/repos/{repo}/tests", get(tests_route))
+        .route("/repos/{repo}/registry", get(registry_route))
 }
 
 /// The events the numbers come from.
@@ -55,7 +56,10 @@ pub fn stats(e: &Engine, repo: &str, since: i64, until: i64) -> Result<Stats> {
     // The price avp.toml gives at the head of the line, or the server's (AVP_MACHINE_HOUR_USD).
     let price = cfg.as_ref().and_then(|c| c.stats.machine_hour_usd).or_else(|| std::env::var("AVP_MACHINE_HOUR_USD").ok().and_then(|v| v.parse().ok()));
     let left_out = cfg.as_ref().filter(|c| takes_skip_files(&c.check)).and_then(|c| c.check.auto_skip).map(|rule| left_out(e, repo, &rule).len()).unwrap_or(0);
-    let mut s = Stats { before, full_red_before: Some(missed_before), tests_left_out: left_out, ..compute(&name, since, until, &records) };
+    let workers = super::workers::versions(&e.db(), repo, since, until)?;
+    let budgets = super::budget::measure(e, repo, &cfg.as_ref().map(|c| c.budget.0.clone()).unwrap_or_default(), until)?;
+    let registry = crate::registry::stats(&e.data, repo, since, until);
+    let mut s = Stats { before, full_red_before: Some(missed_before), tests_left_out: left_out, workers, budgets, registry, ..compute(&name, since, until, &records) };
     if let Some(rate) = price.filter(|r: &f64| *r > 0.0) {
         let cost = s.machine_minutes.total / 60.0 * rate;
         s.cost_usd = Some((cost * 100.0).round() / 100.0);
@@ -173,14 +177,14 @@ fn shares(output: &str) -> Option<f64> {
 }
 
 /// The name of the full suite's shard a step ran in: a flaky one says so after it.
-fn shard(step: &str) -> &str {
+pub(super) fn shard(step: &str) -> &str {
     step.split(" (flaky:").next().unwrap_or(step)
 }
 
 /// What a proof cost the machines, in seconds: every step, a split step's shares added up (its own
 /// time is its slowest share's). A full suite's shard that went red ran twice, red twice or red then
 /// green (flaky), and only the second run's time is kept: it is counted twice.
-fn machine_seconds(p: &Proof, full: bool) -> f64 {
+pub(super) fn machine_seconds(p: &Proof, full: bool) -> f64 {
     let twice: BTreeSet<&str> = if full { p.steps.iter().filter(|s| s.exit != 0 || s.name.contains(" (flaky:")).map(|s| shard(&s.name)).collect() } else { BTreeSet::new() };
     p.steps.iter().map(|s| shares(&s.output).unwrap_or(s.seconds) * if twice.contains(shard(&s.name)) { 2.0 } else { 1.0 }).sum()
 }
@@ -206,6 +210,24 @@ async fn stats_route(State(e): S, P(repo): P<String>, Query(q): Query<StatsQuery
         let r = rid(&e, &repo)?;
         let (since, until) = crate::stats::window(q.since.as_deref(), q.until.as_deref(), now_ms())?;
         stats(&e, &r, since, until)
+    })
+    .await?)
+}
+
+#[derive(Deserialize)]
+struct RegistryQuery {
+    test: String,
+}
+
+/// What a test reads, as the verdict registry keys it, and whether the head would run it: `avp
+/// tests --reads <test>`.
+async fn registry_route(State(e): S, P(repo): P<String>, Query(q): Query<RegistryQuery>) -> R {
+    ok(blocking(move || {
+        let r = rid(&e, &repo)?;
+        let head = e.db.lock().unwrap_or_else(|p| p.into_inner()).head(&r)?;
+        let tree = head.map(|h| e.objects.get_tree(&h.tree)).transpose()?;
+        let cfg = tree.as_ref().and_then(|t| crate::check::read_config(t, &e.objects).ok()).map(|c| c.check).unwrap_or_default();
+        Ok(crate::registry::inputs_of(&e, &r, q.test.trim_start_matches("./"), tree.as_ref(), &cfg))
     })
     .await?)
 }

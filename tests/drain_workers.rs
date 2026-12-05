@@ -35,7 +35,7 @@ fn no_worker_claims_a_proof_while_the_server_drains() {
     rt.spawn(async move { axum::serve(listener, avp::server::router(served).into_make_service_with_connect_info::<std::net::SocketAddr>()).await });
     let http = reqwest::blocking::Client::new();
     let get = |path: &str| -> serde_json::Value { http.get(format!("{base}{path}")).send().unwrap().json().unwrap() };
-    let claim = || http.post(format!("{base}/work/claim")).json(&serde_json::json!({ "wait_s": 2, "parts": true })).send().unwrap();
+    let claim = || http.post(format!("{base}/work/claim")).json(&serde_json::json!({ "wait_s": 2, "parts": true, "version": env!("CARGO_PKG_VERSION") })).send().unwrap();
 
     assert_eq!(http.post(format!("{base}/drain")).send().unwrap().status().as_u16(), 200);
     let t = e.open_task(&r, OpenTask { goal: "a".into(), actor: Actor::default(), scope: vec![], transcript: None }).unwrap();

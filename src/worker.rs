@@ -69,8 +69,9 @@ pub fn work(client: &Client, data: &Path) -> Result<()> {
             eprintln!("avp worker: asked to stop, no proof in hand: leaving");
             return Ok(());
         }
-        // Said, so that a server whose proofs are strangers' code hands none to a worker without one.
-        let claimed: Option<Claimed> = match client.post_maybe("/work/claim", &serde_json::json!({ "wait_s": 25, "parts": true, "sandbox": sandbox.as_ref().map(|s| s.tool) })) {
+        // Said, so that a server whose proofs are strangers' code hands none to a worker without one,
+        // and none to a worker older than what the server and the repo's settings need.
+        let claimed: Option<Claimed> = match client.post_maybe("/work/claim", &serde_json::json!({ "wait_s": 25, "parts": true, "sandbox": sandbox.as_ref().map(|s| s.tool), "version": env!("CARGO_PKG_VERSION") })) {
             Ok(j) => j,
             // A server built without the cloud has no queue: claiming again will not make one.
             Err(e) if crate::client::cloud_only(&e) => return Err(e),

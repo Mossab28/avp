@@ -262,9 +262,11 @@ a proof, `pnpm <script>` starts by reinstalling `node_modules`.
 when the folder looks foreign to it: in a proof, `node_modules` is a link into the setup's cache,
 made once per lockfile.
 
-**The fix.** In a proof, AVP writes `verify-deps-before-run=false` in the proof folder's `.npmrc`
-and `verifyDepsBeforeRun: false` in its `pnpm-workspace.yaml` (the proof's copy: the line's files do
-not change). Keep `setup`, `setup_keys` and `setup_links = ["node_modules"]` as `avp up` and `avp
+**The fix.** In a proof where pnpm runs over the setup's `node_modules` (a `pnpm-lock.yaml` at the
+top, `setup_links = ["node_modules"]`), AVP writes `verify-deps-before-run=false` in the proof
+folder's `.npmrc` and `verifyDepsBeforeRun: false` in its `pnpm-workspace.yaml` (the proof's copy:
+the line's files do not change). Anywhere else the proof folder holds the candidate's files and
+nothing of AVP's. Keep `setup`, `setup_keys` and `setup_links = ["node_modules"]` as `avp up` and `avp
 import-ci` write them, and the install runs once per lockfile. For agents, a session takes a folder
 another session left free, with its install, and a new folder clones the install of a folder whose
 `pnpm-lock.yaml` is the same: `avp_open` (and `avp open`) says so, and that the install has nothing

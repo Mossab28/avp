@@ -404,6 +404,7 @@ fn tools() -> Vec<Value> {
         tool("avp_bisect", "Find the position that broke something: `check` is a shell command that exits 0 when a position is good (a test, a build). The positions between `good` (default: the newest whose full suite is green) and `bad` (default: the head) are halved, each laid out in a scratch folder and checked, down to the first bad one, named with its goal, agent, proof and the check's last lines. Each position checked runs the command once: keep it to what tells.", json!({ "check": { "type": "string", "description": "Run by `sh -c` in the position's folder: `cargo test parser`, `pnpm vitest run src/price.test.ts`." }, "good": { "type": "integer", "description": "A position where the check passes." }, "bad": { "type": "integer", "description": "A position where it fails." } }), &["check"]),
         tool("avp_pick", "Bring a position's change into your open task, three ways, as a replay merges it: how a change AVP reverted (`line.reverted`) comes back on the head with its fix. Files with conflict markers are laid out here to settle; then avp_land proves the whole.", json!({ "position": { "type": "integer" } }), &["position"]),
         tool("avp_why", "Why a file, or one line of it, is what it is: the task that wrote it, its goal, the person and the agent, the proof, and the conversation when it is known. `path` or `path:line`.", json!({ "path": { "type": "string" } }), &["path"]),
+        tool("avp_test_reads", "What a test reads as the verdict registry keys its verdict (files, folders listed, programs it ran), and whether the head of the line would run it again and which input changed: why a proof ran or skipped it.", json!({ "test": { "type": "string", "description": "The test file, from the repo's root." } }), &["test"]),
         tool("avp_context", "What the line remembers of paths, before you read them: for each (a directory by its most changed files, 6 paths at most), the last 3 positions that changed it (position, age, agent, goal) and the open task holding it. `path:line` also says why that line is what it is. Cheaper than reading a big file or grepping for its story.", json!({ "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or directories; `path:line` for one line." } }), &["paths"]),
         tool("avp_tasks", "The repo's open tasks: who is working on what right now.", json!({}), &[]),
         tool("avp_stats", "How the line is doing, as JSON: landings, task opened to landed and to each environment (median and p90 seconds), proof time, machine minutes, red proofs, replays and conflicts, red and flaky full suites, reverts, landings per agent and per person.", json!({ "since": { "type": "string", "description": "From when: 48h, 7d, a date or an RFC3339 time (default: 7d)." }, "until": { "type": "string", "description": "Until when, as since (default: now)." } }), &[]),
@@ -852,7 +853,7 @@ impl Mcp {
         }
         // The tools that only read work before a task is open, on the repo of this checkout: the
         // instructions send an agent to avp_tasks and avp_events first.
-        let reads = matches!(name, "avp_events" | "avp_log" | "avp_why" | "avp_context" | "avp_tasks" | "avp_stats" | "avp_secrets" | "avp_diff" | "avp_bisect" | "avp_proof");
+        let reads = matches!(name, "avp_events" | "avp_log" | "avp_why" | "avp_test_reads" | "avp_context" | "avp_tasks" | "avp_stats" | "avp_secrets" | "avp_diff" | "avp_bisect" | "avp_proof");
         let mut s = match self.state() {
             Ok(s) => s,
             Err(e) if reads => {
@@ -1118,6 +1119,12 @@ impl Mcp {
                 let paths: Vec<String> = args["paths"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
                 anyhow::ensure!(!paths.is_empty(), "paths: the files or directories to ask about (`path:line` for one line)");
                 Ok(crate::history::context_text(&crate::history::context(&self.client, &repo, &paths, s.task.as_deref())?))
+            }
+            "avp_test_reads" => {
+                let test = args["test"].as_str().context("test")?;
+                let enc: String = test.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/._-".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+                let t: crate::registry::TestInputs = self.client.get(&format!("/repos/{repo}/registry?test={enc}"))?;
+                Ok(crate::registry::inputs_text(&t))
             }
             "avp_stats" => {
                 let (since, until) = crate::stats::window(Some(args["since"].as_str().unwrap_or("7d")), args["until"].as_str(), now_ms())?;

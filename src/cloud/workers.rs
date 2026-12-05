@@ -5,6 +5,12 @@
 //! itself, as before, unless its proofs are strangers' code (AVP_SANDBOX): then only a sandboxed
 //! worker gets one, and a proof none finished in time is red. Here too the drain (`POST /drain`), what the server's own machine asks before
 //! it takes a new version, and `GET /work`, what an autoscaler follows.
+//!
+//! A worker says its version when it claims. One that says none, or is more than a release line
+//! behind the server, gets no proof: on 18/11 a forgotten fleet of 0.4.16 workers kept claiming
+//! Murmell's proofs three weeks after a move, ignoring settings and handing a step a password. A
+//! worker that reads a repo's avp.toml as unknown where the server reads it gets none of that repo's
+//! proofs again (`worker.outdated`), and the proof goes to another. `avp stats` lists the versions.
 
 use crate::engine::Engine;
 use crate::model::*;
@@ -82,6 +88,11 @@ struct Queue {
     claimed_at: HashMap<String, Instant>,
     /// Where each claimed job stands, as its worker last said.
     phase: HashMap<String, String>,
+    /// The version of the worker that claimed each job.
+    claimed_by: HashMap<String, Version>,
+    /// By repo, the newest worker version that read its settings as unknown: no worker at or below
+    /// it gets that repo's jobs. Learned from the workers, kept in `worker_needs`.
+    needs: HashMap<String, Version>,
 }
 
 /// What a proof stopped halfway gives back: one step, cancelled.
@@ -207,8 +218,9 @@ impl Dispatcher {
     }
 
     /// The oldest waiting job this worker can run, waiting up to `wait` for one: a worker from
-    /// before parts never gets one, it would run the whole proof.
-    pub fn claim(&self, wait: Duration, parts: bool) -> Option<Job> {
+    /// before parts never gets one, it would run the whole proof, nor one older than its repo's
+    /// settings need.
+    pub fn claim(&self, wait: Duration, parts: bool, version: Version) -> Option<Job> {
         let deadline = Instant::now() + wait;
         let mut q = self.lock();
         loop {
@@ -216,13 +228,14 @@ impl Dispatcher {
             // what already landed (Murmell, 05/11: its 14 shards took the 8 workers after each
             // landing, 64 % of the machine time). A shard waiting past BACKGROUND_WAIT is served
             // in its turn again, so a line busy with proofs still gets its verdict.
-            let eligible = |j: &Job| parts || j.part.is_none();
+            let eligible = |j: &Job| (parts || j.part.is_none()) && q.needs.get(&j.repo).is_none_or(|n| version > *n);
             let background = |j: &Job| j.name.starts_with("line-") && q.queued_at.get(&j.id).is_none_or(|t| t.elapsed() < BACKGROUND_WAIT);
             let pick = q.waiting.iter().position(|j| eligible(j) && !background(j)).or_else(|| q.waiting.iter().position(eligible));
             if let Some(i) = pick {
                 let job = q.waiting.remove(i).unwrap();
                 q.claimed_at.entry(job.id.clone()).or_insert_with(Instant::now);
                 q.claimed.insert(job.id.clone(), (Instant::now(), job.clone()));
+                q.claimed_by.insert(job.id.clone(), version);
                 return Some(job);
             }
             let now = Instant::now();
@@ -266,10 +279,43 @@ impl Dispatcher {
         q.claimed.remove(id);
         q.cancelled.remove(id);
         q.phase.remove(id);
+        q.claimed_by.remove(id);
         match q.replies.remove(id) {
             Some(tx) => tx.send(steps).is_ok(),
             None => false,
         }
+    }
+
+    /// The worker that claimed `id` read its repo's settings as unknown: workers of its version and
+    /// older get none of that repo's jobs from now on, and this one goes back to the front of the
+    /// queue for a newer worker (or the server). The job's repo and the version it learned, once.
+    pub fn misread(&self, id: &str) -> Option<(String, Version)> {
+        let mut q = self.lock();
+        let version = q.claimed_by.remove(id)?;
+        let (_, job) = q.claimed.remove(id)?;
+        q.phase.remove(id);
+        let repo = job.repo.clone();
+        q.waiting.push_front(job);
+        let learned = q.needs.get(&repo).is_none_or(|n| version > *n);
+        if learned {
+            q.needs.insert(repo.clone(), version);
+        }
+        drop(q);
+        self.cv.notify_all();
+        learned.then_some((repo, version))
+    }
+
+    /// The repos whose waiting jobs a worker of `version` may not take, and the newest version that
+    /// misread each one's settings.
+    pub fn held_back(&self, version: Version) -> Vec<(String, Version)> {
+        let q = self.lock();
+        let repos: std::collections::BTreeSet<&String> = q.waiting.iter().map(|j| &j.repo).filter(|r| q.needs.get(*r).is_some_and(|n| version <= *n)).collect();
+        repos.into_iter().map(|r| (r.clone(), q.needs[r])).collect()
+    }
+
+    /// The claimed job `id`, as it was handed out.
+    pub fn job(&self, id: &str) -> Option<Job> {
+        self.lock().claimed.get(id).map(|(_, j)| j.clone())
     }
 
     /// Where the proof of `name` (a task's id) stands in the queue: waiting for a machine behind
@@ -356,6 +402,9 @@ struct Claim {
     /// The worker runs each job in a sandbox (AVP_SANDBOX): docker or podman.
     #[serde(default)]
     sandbox: Option<String>,
+    /// The worker's AVP version. A worker from before it was said sends none.
+    #[serde(default)]
+    version: Option<String>,
 }
 /// A worker asks for a proof to run; answers 204 after `wait_s` (at most 55 s) if there is none,
 /// or while the server drains.
@@ -364,11 +413,171 @@ async fn work_claim(State(e): S, Json(req): Json<Claim>) -> R {
     if let Some(refused) = unsandboxed(&req, sandboxed_only()) {
         return Err(err(anyhow::anyhow!(refused)));
     }
+    let said = req.version.clone().unwrap_or_default();
+    let version = match outdated(req.version.as_deref(), env!("CARGO_PKG_VERSION")) {
+        Ok(v) => v,
+        Err(why) => {
+            // Before a job, and before its secrets: an outdated worker never sees them.
+            let e2 = e.clone();
+            blocking(move || Ok(seen(&e2, "", &said, false))).await?;
+            return Err((StatusCode::UPGRADE_REQUIRED, Json(serde_json::json!({ "error": why }))).into_response());
+        }
+    };
     let wait = std::time::Duration::from_secs(req.wait_s.unwrap_or(25).min(55));
-    match blocking(move || Ok(claim_undrained(d, wait, req.parts).map(|job| with_secrets(&e, job)))).await? {
-        Some(claimed) => ok(claimed),
-        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    let parts = req.parts;
+    let got = blocking(move || {
+        load_needs(&e, d);
+        Ok(match claim_undrained(d, wait, parts, version) {
+            Some(job) => {
+                seen(&e, &job.repo, &said, true);
+                Ok(with_secrets(&e, job))
+            }
+            None => Err(held_back(&e, d, version, &said)),
+        })
+    })
+    .await?;
+    match got {
+        Ok(claimed) => ok(claimed),
+        Err(None) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(Some(why)) => Err((StatusCode::UPGRADE_REQUIRED, Json(serde_json::json!({ "error": why }))).into_response()),
     }
+}
+
+/// An AVP version, `0.7.12`: what follows the third number (`-rc1`, ` (without the cloud
+/// feature)`) is left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub u64, pub u64, pub u64);
+
+impl Version {
+    pub fn parse(s: &str) -> Option<Self> {
+        let mut n = s.trim().trim_start_matches('v').splitn(3, '.');
+        let mut next = |all: bool| -> Option<u64> {
+            let part = n.next()?;
+            let digits: String = if all { part.to_string() } else { part.chars().take_while(char::is_ascii_digit).collect() };
+            digits.parse().ok()
+        };
+        Some(Version(next(true)?, next(true)?, next(false)?))
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// The version a worker said, when this server (AVP `server`) hands it proofs; why not, otherwise.
+/// The oldest it takes is derived from its own version, never written by hand: the release line
+/// before its own (a 0.7 server takes 0.6 and 0.7 workers), which a rolling upgrade needs. A worker
+/// that says no version is from before workers said it, older than that.
+fn outdated(said: Option<&str>, server: &str) -> Result<Version, String> {
+    let server = Version::parse(server).unwrap_or(Version(0, 0, 0));
+    let oldest = Version(server.0, server.1.saturating_sub(1), 0);
+    let upgrade = format!("Upgrade it to AVP {server}, as the server (its image, or install.sh): an outdated worker may ignore settings it does not know and hand a step what it should not");
+    match said.filter(|s| !s.trim().is_empty()) {
+        None => Err(format!("this worker does not say its version: it is from before workers said it, older than the {}.{} this server (AVP {server}) hands proofs to at least. {upgrade}", oldest.0, oldest.1)),
+        Some(s) => match Version::parse(s) {
+            Some(v) if v >= oldest => Ok(v),
+            Some(v) => Err(format!("this worker runs AVP {v}, older than the {}.{} this server (AVP {server}) hands proofs to at least. {upgrade}", oldest.0, oldest.1)),
+            None => Err(format!("this worker says its version is {s:?}, which is no AVP version. {upgrade}")),
+        },
+    }
+}
+
+/// Why a claim of `version` got nothing: the waiting jobs it may not take, when there are some.
+fn held_back(e: &Engine, d: &Dispatcher, version: Version, said: &str) -> Option<String> {
+    let held = d.held_back(version);
+    let names: Vec<String> = held
+        .iter()
+        .map(|(repo, need)| {
+            seen(e, repo, said, false);
+            let name = e.db().repo(repo).map(|r| r.name).unwrap_or_else(|_| repo.clone());
+            format!("{name} (a worker on AVP {need} read its avp.toml as unknown)")
+        })
+        .collect();
+    (!names.is_empty()).then(|| format!("the proofs waiting here need a worker newer than this one (AVP {version}): {}. Upgrade it to AVP {}, as the server", names.join(", "), env!("CARGO_PKG_VERSION")))
+}
+
+/// Whether a worker's failed step is its reading of avp.toml: serde's words for a key or a value it
+/// does not know, which a newer AVP added.
+fn misread_settings(steps: &[Step]) -> bool {
+    steps.iter().any(|s| s.name == "worker" && ["avp.toml", "trame.toml"].iter().any(|f| s.output.contains(f)) && ["unknown field", "unknown variant"].iter().any(|w| s.output.contains(w)))
+}
+
+/// The tables of what the workers said: their claims by day, repo and version (a refused one's repo
+/// is empty when it was refused before any job), and what each repo's settings need.
+fn tables(db: &crate::db::Db) -> Result<()> {
+    db.conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS worker_claims (
+           day INTEGER NOT NULL, repo TEXT NOT NULL, version TEXT NOT NULL, claims INTEGER NOT NULL DEFAULT 0,
+           refused INTEGER NOT NULL DEFAULT 0, last_at INTEGER NOT NULL, PRIMARY KEY (day, repo, version)
+         );
+         CREATE TABLE IF NOT EXISTS worker_needs (repo TEXT PRIMARY KEY, above TEXT NOT NULL, at INTEGER NOT NULL);",
+    )?;
+    Ok(())
+}
+
+/// A claim of a worker that said `version` (empty: none), handed a job of `repo` or refused.
+fn seen(e: &Engine, repo: &str, version: &str, handed: bool) {
+    let now = now_ms();
+    let db = e.db();
+    let r = tables(&db).and_then(|()| {
+        db.conn.execute(
+            "INSERT INTO worker_claims (day, repo, version, claims, refused, last_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (day, repo, version) DO UPDATE SET claims = claims + ?4, refused = refused + ?5, last_at = ?6",
+            rusqlite::params![now / 86_400_000, repo, version.trim(), i64::from(handed), i64::from(!handed), now],
+        )?;
+        Ok(())
+    });
+    if let Err(err) = r {
+        eprintln!("a worker's claim not counted: {err:#}");
+    }
+}
+
+/// What each repo's settings need, read once into the queue: a server that restarts keeps it.
+fn load_needs(e: &Engine, d: &Dispatcher) {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| {
+        let db = e.db();
+        let read = || -> Result<Vec<(String, String)>> {
+            tables(&db)?;
+            let mut st = db.conn.prepare("SELECT repo, above FROM worker_needs")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        match read() {
+            Ok(rows) => d.lock().needs.extend(rows.into_iter().filter_map(|(r, v)| Some((r, Version::parse(&v)?)))),
+            Err(err) => eprintln!("what repos' settings need of workers not read: {err:#}"),
+        }
+    });
+}
+
+/// The versions of the workers that claimed proofs of `repo` (or were refused before any) over
+/// the days of [since, until), the newest version first.
+pub fn versions(db: &crate::db::Db, repo: &str, since: i64, until: i64) -> Result<Vec<crate::stats::WorkerVersion>> {
+    tables(db)?;
+    let mut st = db.conn.prepare(
+        "SELECT version, SUM(claims), SUM(refused), MAX(last_at) FROM worker_claims WHERE (repo = ?1 OR repo = '') AND day >= ?2 AND day <= ?3 GROUP BY version",
+    )?;
+    let rows = st.query_map(rusqlite::params![repo, since / 86_400_000, (until - 1) / 86_400_000], |r| {
+        Ok(crate::stats::WorkerVersion { version: r.get(0)?, claims: r.get::<_, i64>(1)? as usize, refused: r.get::<_, i64>(2)? as usize, last_at: r.get(3)? })
+    })?;
+    let mut all: Vec<crate::stats::WorkerVersion> = rows.collect::<rusqlite::Result<_>>()?;
+    all.sort_by_key(|w| std::cmp::Reverse(Version::parse(&w.version)));
+    Ok(all)
+}
+
+/// A repo's settings outgrew the workers of `version`: kept, said in an event (and to the webhooks).
+fn outgrown(e: &Engine, repo: &str, version: Version, said: &str) -> Result<()> {
+    let db = e.db();
+    tables(&db)?;
+    db.conn.execute(
+        "INSERT INTO worker_needs (repo, above, at) VALUES (?1, ?2, ?3) ON CONFLICT (repo) DO UPDATE SET above = ?2, at = ?3",
+        rusqlite::params![repo, version.to_string(), now_ms()],
+    )?;
+    let what: String = said.lines().find(|l| l.contains("unknown")).unwrap_or(said).chars().take(300).collect();
+    eprintln!("{repo}: a worker on AVP {version} read avp.toml as unknown ({what}): no worker at or below it gets its proofs now");
+    e.emit_told(&db, repo, "worker.outdated", None, serde_json::json!({ "version": version.to_string(), "server": env!("CARGO_PKG_VERSION"), "said": what }))
 }
 
 /// Why a worker that does not run its jobs in a sandbox gets none from a server whose proofs are
@@ -398,11 +607,11 @@ fn with_secrets(e: &Engine, job: Job) -> Claimed {
 /// slices of a second, each one after a look at the drain: a drain that begins while a claim waits
 /// lets that claim's job go within a second at most, a job that then runs and counts as running,
 /// which the updater waits for.
-fn claim_undrained(d: &Dispatcher, wait: std::time::Duration, parts: bool) -> Option<Job> {
+fn claim_undrained(d: &Dispatcher, wait: std::time::Duration, parts: bool, version: Version) -> Option<Job> {
     let deadline = std::time::Instant::now() + wait;
     let left = || deadline.saturating_duration_since(std::time::Instant::now());
     while !left().is_zero() && crate::check::lifted_within(left()) {
-        if let Some(job) = d.claim(left().min(std::time::Duration::from_secs(1)), parts) {
+        if let Some(job) = d.claim(left().min(std::time::Duration::from_secs(1)), parts, version) {
             crate::check::claimed(&job.id);
             return Some(job);
         }
@@ -424,6 +633,15 @@ async fn work_result(State(e): S, P(id): P<String>, Json(req): Json<WorkResult>)
     let Some(d) = dispatcher() else { return Err(err(anyhow::anyhow!("workers are off"))) };
     let kept = crate::check::Kept::new(&e.data);
     let accepted = blocking(move || {
+        // Red because the worker does not know a setting the server reads: the worker's fault, not
+        // the tree's. The proof goes to another worker, and this version gets none of the repo's.
+        if misread_settings(&req.steps) && d.job(&id).is_some_and(|j| crate::check::read_config(&j.tree, &e.objects).is_ok()) {
+            let said = req.steps.iter().find(|s| s.name == "worker").map(|s| s.output.clone()).unwrap_or_default();
+            if let Some((repo, version)) = d.misread(&id) {
+                outgrown(&e, &repo, version, &said)?;
+            }
+            return Ok(false);
+        }
         for (key, step) in &req.kept {
             if let Err(err) = kept.put(key, step, None) {
                 eprintln!("{id}: a step's log not kept: {err:#}");
@@ -516,10 +734,59 @@ mod tests {
     /// A server whose proofs are strangers' code hands none to a worker that runs them on its machine.
     #[test]
     fn a_sandboxed_server_hands_proofs_to_sandboxed_workers_only() {
-        let claim = |sandbox: Option<&str>| Claim { wait_s: None, parts: true, sandbox: sandbox.map(String::from) };
+        let claim = |sandbox: Option<&str>| Claim { wait_s: None, parts: true, sandbox: sandbox.map(String::from), version: None };
         assert!(unsandboxed(&claim(None), true).unwrap().contains("AVP_SANDBOX=docker"));
         assert!(unsandboxed(&claim(Some(" ")), true).is_some());
         assert_eq!(unsandboxed(&claim(Some("docker")), true), None);
         assert_eq!(unsandboxed(&claim(None), false), None);
+    }
+
+    /// The 0.4.16 fleet of 18/11 gets nothing from a 0.7 server, nor a worker that says no version,
+    /// and both hear why; the release line before the server's still claims (a rolling upgrade).
+    #[test]
+    fn an_outdated_worker_is_refused_and_told_why() {
+        assert!(outdated(Some("0.4.16"), "0.7.12").unwrap_err().contains("runs AVP 0.4.16, older than the 0.6"));
+        assert!(outdated(None, "0.7.12").unwrap_err().contains("Upgrade it to AVP 0.7.12"));
+        assert!(outdated(Some("nightly"), "0.7.12").is_err());
+        assert_eq!(outdated(Some("0.6.3"), "0.7.12"), Ok(Version(0, 6, 3)));
+        assert_eq!(outdated(Some("0.7.13-rc1"), "0.7.12"), Ok(Version(0, 7, 13)));
+    }
+
+    /// A worker that reads a repo's avp.toml as unknown gives its job back: a newer worker takes it,
+    /// and workers of that version get none of the repo's jobs again, with the reason.
+    #[test]
+    fn a_worker_that_misreads_the_settings_gives_way_to_a_newer_one() {
+        let d = Dispatcher { q: Mutex::new(Queue::default()), cv: Condvar::new() };
+        let job = Job { id: "j1".into(), repo: "r1".into(), tree: Default::default(), tree_hash: "h".into(), name: "task".into(), files: vec![], steps_override: None, part: None };
+        d.lock().waiting.push_back(job);
+        let (old, new) = (Version(0, 7, 12), Version(0, 7, 13));
+        assert_eq!(d.claim(Duration::ZERO, true, old).map(|j| j.id).as_deref(), Some("j1"));
+        let said = vec![Step { name: "worker".into(), command: String::new(), exit: 1, seconds: 0.1, output: "the worker could not run this proof: avp.toml: unknown field `budget`, expected one of `check`, `envs`".into() }];
+        assert!(misread_settings(&said));
+        assert_eq!(d.misread("j1"), Some(("r1".to_string(), old)), "learned once");
+        assert!(d.claim(Duration::ZERO, true, old).is_none(), "not to the same version again");
+        assert_eq!(d.held_back(old), vec![("r1".to_string(), old)]);
+        assert_eq!(d.claim(Duration::ZERO, true, new).map(|j| j.id).as_deref(), Some("j1"), "a newer worker takes it");
+        assert!(!misread_settings(&[Step { name: "tests".into(), output: "unknown field in a test's own toml, avp.toml".into(), ..said[0].clone() }]), "a step's own red is the tree's");
+    }
+
+    /// `avp stats` lists the versions that claimed in the window, the newest first, refusals
+    /// counted beside them.
+    #[test]
+    fn the_versions_that_claimed_are_counted() {
+        let dir = std::env::temp_dir().join(format!("avp-test-workers-{}", ulid::Ulid::new()));
+        let e = Engine::open(&dir).unwrap();
+        seen(&e, "r1", "0.7.12", true);
+        seen(&e, "r1", "0.7.12", true);
+        seen(&e, "", "", false);
+        seen(&e, "", "0.4.16", false);
+        seen(&e, "r2", "0.7.13", true);
+        let now = now_ms();
+        let all = versions(&e.db(), "r1", now - 7 * 86_400_000, now + 1).unwrap();
+        let got: Vec<(&str, usize, usize)> = all.iter().map(|w| (w.version.as_str(), w.claims, w.refused)).collect();
+        assert_eq!(got, vec![("0.7.12", 2, 0), ("0.4.16", 0, 1), ("", 0, 1)]);
+        let text = crate::stats::text(&crate::stats::Stats { workers: all, ..Default::default() });
+        assert!(text.contains("0.7.12 2 proofs; 0.4.16 0 proofs, 1 claim refused (outdated); unsaid (older) 0 proofs, 1 claim refused"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

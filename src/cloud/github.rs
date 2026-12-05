@@ -1,5 +1,6 @@
 //! AVP's bridge to GitHub, inside `avp serve` when the server has AVP_GITHUB_BRIDGE=1: what
-//! deploy/k8s/scripts/watch.mjs did beside our own server, for every server. Every 30 s, a
+//! deploy/k8s/scripts/watch.mjs did beside our own server, for every server. Every 30 s, and at
+//! once when a full suite ends or a position is promoted (`wake`), a
 //! promotion whose deploy is a `github_workflow` is carried out (the workflow dispatched on the
 //! branch, its run found, its pending deployment approved in the name of who promoted, followed to
 //! its end), the full suite's verdict of each position becomes the commit status `avp/full` on its
@@ -14,10 +15,33 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often the bridge reads GitHub and the environments.
 pub const EVERY: Duration = Duration::from_secs(30);
+
+/// How soon the bridge looks again while a promotion waits for its position's git commit: the
+/// mirror writes it within seconds, and that look reads AVP's database alone, never GitHub.
+const SOON: Duration = Duration::from_secs(2);
+
+/// Rung by a full suite's verdict and by a promotion: the bridge's next round starts at once. On a
+/// 30 s round alone, Murmell's deploys started 22 s (median) and 202 s (p90) after their suite was
+/// green, 21/11. A ring during a round is kept for the next one.
+static BELL: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// What has just changed what the bridge carries: it goes round now rather than at its next turn.
+pub fn wake() {
+    *BELL.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    BELL.1.notify_all();
+}
+
+/// Waits `most`, or until `wake` rings: true when it rang.
+fn rest(most: Duration) -> bool {
+    let rung = BELL.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut rung, _) = BELL.1.wait_timeout_while(rung, most, |rung| !*rung).unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *rung)
+}
 
 /// A workflow dispatched whose run does not show within this long never started: the deploy failed.
 const NO_RUN_MS: i64 = 10 * 60_000;
@@ -41,11 +65,11 @@ pub fn start(engine: Engine) {
                 None
             }
         };
-        eprintln!("github bridge on, every {} s", EVERY.as_secs());
+        eprintln!("github bridge on, every {} s and at once when a full suite ends or a position is promoted", EVERY.as_secs());
         let mut bridge = Bridge::new(engine, github);
         loop {
-            bridge.round(now_ms());
-            std::thread::sleep(EVERY);
+            let soon = bridge.round(now_ms());
+            rest(if soon { SOON } else { EVERY });
         }
     });
 }
@@ -137,6 +161,8 @@ struct Carried {
     run: Option<(u64, String)>,
     /// Over, and still asked for: the step it ended on (failed, or waiting for `serves`) and when.
     over: Option<(String, i64)>,
+    /// Its position has no git commit yet: the mirror writes it in a moment.
+    waits_git: bool,
 }
 
 impl Bridge {
@@ -147,12 +173,16 @@ impl Bridge {
         Self { engine, github, http, started: now_ms(), deploys: HashMap::new(), sent, file, said: HashMap::new() }
     }
 
-    /// One round over every repo of the server.
-    pub fn round(&mut self, now: i64) {
+    /// One round over every repo of the server: true when a promotion waits for its git commit,
+    /// which the next round should look for soon.
+    pub fn round(&mut self, now: i64) -> bool {
         let repos = self.engine.db.lock().unwrap_or_else(|e| e.into_inner()).repos();
         let repos = match repos {
             Ok(r) => r,
-            Err(e) => return self.say("repos", Err(e)),
+            Err(e) => {
+                self.say("repos", Err(e));
+                return false;
+            }
         };
         for repo in repos {
             let cfg = match self.engine.config(&repo.id) {
@@ -171,6 +201,7 @@ impl Bridge {
                 self.say(&format!("{} avp/full", repo.name), r);
             }
         }
+        self.deploys.values().any(|c| c.waits_git)
     }
 
     fn say(&mut self, what: &str, r: Result<()>) {
@@ -304,7 +335,7 @@ impl Carried {
     /// A promotion as the events left it: its run once found (a server that restarted follows it
     /// again rather than dispatching twice), its failure once told.
     fn recorded(engine: &Engine, repo: &str, env: &str, promotion: Promotion) -> Result<Self> {
-        let mut c = Carried { promotion, dispatched: None, before: BTreeSet::new(), run: None, over: None };
+        let mut c = Carried { promotion, dispatched: None, before: BTreeSet::new(), run: None, over: None, waits_git: false };
         let events = engine.db.lock().unwrap_or_else(|e| e.into_inner()).events_of(repo, &["deploy.dispatched", "env.failed"], c.promotion.at)?;
         for e in events.iter().filter(|e| e.data["env"] == env && e.data["position"] == c.promotion.position) {
             match e.kind.as_str() {
@@ -350,6 +381,7 @@ impl Target<'_> {
         if c.run.is_none() {
             // Read now: the mirror may have written the position's commit since it was promoted.
             let git = self.engine.db.lock().unwrap_or_else(|e| e.into_inner()).line_at(self.repo, p.position)?.git;
+            c.waits_git = git.is_none();
             let Some(git) = git else {
                 self.progress(c, format!("waits for position {}'s git commit, which the mirror writes", p.position), p.at);
                 return Ok(());
@@ -565,4 +597,26 @@ fn query(v: &str) -> String {
 
 fn time(v: &Value) -> Option<i64> {
     v.as_str().and_then(|s| crate::stats::parse_time(s).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A green suite or a promotion rings: the bridge's rest ends then, not 30 s later, and a ring
+    /// that comes while it goes round is kept for its next rest.
+    #[test]
+    fn a_ring_ends_the_bridges_rest_at_once() {
+        let start = Instant::now();
+        let ringer = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            wake();
+        });
+        assert!(rest(EVERY), "woken, not timed out");
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        ringer.join().unwrap();
+        wake();
+        let again = Instant::now();
+        assert!(rest(EVERY) && again.elapsed() < Duration::from_secs(1), "the ring before the rest is not lost");
+    }
 }

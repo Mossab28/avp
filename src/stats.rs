@@ -118,6 +118,9 @@ pub struct Stats {
     pub full_red_before: Option<usize>,
     /// The test files `[check] auto_skip` leaves out of the proofs now.
     pub tests_left_out: usize,
+    /// The verdict registry (`registry` of a step or a shard): what it knows, would save, missed.
+    /// None: no step of the repo ever reported what its tests read.
+    pub registry: Option<crate::registry::RegistryStats>,
     /// Landings that undo a position (`avp revert`).
     pub reverts: usize,
     pub by_agent: BTreeMap<String, usize>,
@@ -125,6 +128,47 @@ pub struct Stats {
     /// The before a person saved (`avp stats --github --before --save`), whatever the window: what
     /// AVP Live compares with, labeled "before AVP".
     pub before: Option<Before>,
+    /// The versions of the proof workers that claimed in the window, the newest first: a forgotten
+    /// fleet of old ones shows here, refused.
+    pub workers: Vec<WorkerVersion>,
+    /// The budgets of `[budget]` in avp.toml, each as the last day of the window measures it.
+    pub budgets: Vec<Budget>,
+}
+
+/// A proof worker's version as `avp stats` lists it: what it claimed in the window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WorkerVersion {
+    /// `0.7.12`, or empty for a worker from before workers said their version.
+    pub version: String,
+    /// Proofs it was handed, and claims refused because it is outdated.
+    pub claims: usize,
+    pub refused: usize,
+    pub last_at: i64,
+}
+
+/// A budget of `[budget]` and how the day before `until` measured it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Budget {
+    /// Its name in avp.toml: `proof_s`, `full_s`, `to_staging_s`, `machine_min_per_landing`.
+    pub name: String,
+    pub limit: f64,
+    /// The day's median (seconds), or machine minutes per landing; None when the day had none.
+    pub figure: Option<f64>,
+    pub over: bool,
+    /// The part of the chain that grew most against the week before, when it is over.
+    pub grew: Option<Grew>,
+}
+
+/// A part of the chain (`wait for a machine`, `setup`, `step tests`, `shard web`, `deploy to
+/// staging`) and its figure the week before and on the day.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Grew {
+    pub part: String,
+    pub before: Option<f64>,
+    pub now: f64,
 }
 
 // ---- times ----
@@ -291,7 +335,16 @@ pub fn text(s: &Stats) -> String {
     if s.landings > 0 || s.tests_left_out > 0 {
         rows.push(("Missed by the proof".into(), missed(s)));
     }
+    if let Some(r) = &s.registry {
+        rows.extend(registry_rows(r));
+    }
     rows.push(("The line moved".into(), format!("{} of {}, {} handed back", count(s.replays, "replay"), count(s.tasks_replayed, "task"), count(s.conflicts, "conflict"))));
+    for (i, b) in s.budgets.iter().enumerate() {
+        rows.push((if i == 0 { "Budgets, last day".into() } else { String::new() }, budget(b)));
+    }
+    if !s.workers.is_empty() {
+        rows.push(("Proof workers".into(), workers(&s.workers)));
+    }
     if let Some(b) = &s.before {
         rows.push(("Before AVP".into(), format!("{}, {} (median) to main, {} min of CI: {}, {}", count(b.pull_requests, "pull request"), duration(b.opened_to_merged.median_s), thousands(b.job_minutes), b.repo, span(&b.since, &b.until))));
     }
@@ -300,6 +353,54 @@ pub fn text(s: &Stats) -> String {
         out.push_str(&format!("\n  {k:<21}{v}"));
     }
     out
+}
+
+/// `proof_s 60 s: 75 s, over: wait for a machine grew from 5 s to 22 s`.
+fn budget(b: &Budget) -> String {
+    let minutes = !b.name.ends_with("_s");
+    let say = |v: Option<f64>| if minutes { v.map(|v| format!("{v:.1} min")).unwrap_or_else(|| "-".into()) } else { duration(v) };
+    let mut out = format!("{} {}: {}", b.name, say(Some(b.limit)), say(b.figure));
+    if b.over {
+        out.push_str(", over");
+        if let Some(g) = &b.grew {
+            match g.before {
+                Some(was) => out.push_str(&format!(": {} grew from {} to {}", g.part, say(Some(was)), say(Some(g.now)))),
+                None => out.push_str(&format!(": {} is new, {}", g.part, say(Some(g.now)))),
+            }
+        }
+    } else if b.figure.is_some() {
+        out.push_str(", within");
+    }
+    out
+}
+
+/// `0.7.13 412 proofs; 0.4.16 0 proofs, 380 claims refused (outdated)`.
+fn workers(all: &[WorkerVersion]) -> String {
+    let one = |w: &WorkerVersion| {
+        let name = if w.version.is_empty() { "unsaid (older)" } else { &w.version };
+        let refused = if w.refused > 0 { format!(", {} refused (outdated)", count(w.refused, "claim")) } else { String::new() };
+        format!("{name} {}{refused}", count(w.claims, "proof"))
+    };
+    all.iter().map(one).collect::<Vec<_>>().join("; ")
+}
+
+/// The verdict registry: what it covers, what it would save (audit) or saved (on), what it missed.
+fn registry_rows(r: &crate::registry::RegistryStats) -> Vec<(String, String)> {
+    let share = |part: f64, all: f64| if all > 0.0 { format!(" ({:.0} %)", 100.0 * part / all) } else { String::new() };
+    let mut rows = vec![("Verdict registry".to_string(), format!("{} known in {}, {} green on what they read", count(r.tests, "test"), count(r.scopes, "step"), r.green))];
+    if r.audited > 0 {
+        rows.push(("  audit".into(), format!("{} of {} test runs would not have run{}, about {} of {} min of machine", r.would_skip, r.audited, share(r.would_skip as f64, r.audited as f64), thousands(r.would_save_minutes), thousands(r.audited_minutes))));
+    }
+    if r.ran > 0 || r.skipped > 0 {
+        rows.push(("  on".into(), format!("{} test runs, {} not run as green on what they read{}, about {} min of machine not spent", r.ran, r.skipped, share(r.skipped as f64, (r.ran + r.skipped) as f64), thousands(r.saved_minutes))));
+    }
+    let widened = if r.widened > 0 { format!("; {} run on every change after a miss", count(r.widened, "test")) } else { String::new() };
+    let named = r.last_misses.iter().map(|m| m.test.as_str()).collect::<Vec<_>>().join(", ");
+    rows.push(("  missed".into(), match r.misses {
+        0 => format!("none: no test it would have skipped went red{widened}"),
+        n => format!("{} it would have skipped went red ({named}): each runs on every change until green 10 times{widened}; `avp tests --reads <test>` says what it reads", count(n as usize, "test")),
+    }));
+    rows
 }
 
 /// The guard of `[check] auto_skip`: what went red only in the full suite, whether it grew since the

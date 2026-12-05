@@ -189,6 +189,8 @@ struct Job {
     clock: Vec<String>,
     /// It ran on a clock and nothing else: as a shard, it runs after each batch of landings too.
     clock_only: bool,
+    /// The paths whose change made GitLab run it (`rules: changes`): the shard's `inputs`.
+    inputs: Vec<String>,
 }
 
 struct Script {
@@ -721,7 +723,7 @@ fn gh_job(file: &str, stem: &str, id: &str, job: &Yaml, steps: &[Yaml], wf_env: 
             once.push(s);
         }
     }
-    Job { at, stem: stem.into(), id: id.into(), scripts, env, services, matrix, matrix_env: false, secrets: once, clock: vec![], clock_only: false }
+    Job { at, stem: stem.into(), id: id.into(), scripts, env, services, matrix, matrix_env: false, secrets: once, clock: vec![], clock_only: false, inputs: vec![] }
 }
 
 static HEALTH: LazyLock<Regex> = LazyLock::new(|| re(r#"--health-cmd[= ]+("[^"]*"|'[^']*'|\S+)"#));
@@ -852,6 +854,9 @@ fn gitlab(file: &str, doc: &Yaml, ci: &mut Ci) {
     let default = &doc["default"];
     let pick = |k: &str| if default[k].is_badvalue() { doc[k].clone() } else { default[k].clone() };
     let globals = pairs(&doc["variables"]);
+    // What a check job says that avp.toml has no place for: (what, its detail, the job), said once
+    // per what and detail with every job that says it.
+    let mut said: Vec<(&str, String, String)> = Vec::new();
     for (id, raw) in entries(doc) {
         if GITLAB_KEYWORDS.contains(&id.as_str()) || id.starts_with('.') || !raw.is_hash() {
             continue;
@@ -873,6 +878,28 @@ fn gitlab(file: &str, doc: &Yaml, ci: &mut Ci) {
         let schedule = (!conds.is_empty() && conds.iter().all(|c| c.contains("schedule"))) || (!only.is_empty() && only.iter().all(|o| o == "schedules"));
         let tags = (!conds.is_empty() && conds.iter().all(|c| c.contains("CI_COMMIT_TAG") && !c.contains("== null") && !c.contains("!$CI_COMMIT_TAG"))) || (!only.is_empty() && only.iter().all(|o| o == "tags"));
         let manual = job["when"].as_str() == Some("manual") || (!runnable.is_empty() && runnable.iter().all(|r| r["when"].as_str() == Some("manual")));
+        // `rules: changes` (or `only: changes`): the shard's inputs, when every rule that runs the
+        // job names paths and no rule that names paths keeps it from running.
+        let (mut inputs, mut changes_unsaid) = (Vec::new(), !job["except"]["changes"].is_badvalue());
+        if rules.iter().any(|r| !changes_of(r).is_empty()) {
+            if runnable.iter().all(|r| !changes_of(r).is_empty()) && !rules.iter().any(|r| r["when"].as_str() == Some("never") && !changes_of(r).is_empty()) {
+                inputs = runnable.iter().flat_map(|r| changes_of(r)).collect();
+            } else {
+                changes_unsaid = true;
+            }
+        } else if job["only"].is_hash() {
+            inputs = changes_of(&job["only"]);
+        }
+        let mut inputs: Vec<String> = inputs.iter().flat_map(|p| braces(p)).fold(Vec::new(), |mut all, p| {
+            if !all.contains(&p) {
+                all.push(p);
+            }
+            all
+        });
+        if inputs.iter().any(|p| p.contains('$')) {
+            inputs.clear();
+            changes_unsaid = true;
+        }
         if !job["trigger"].is_badvalue() {
             ci.note(&at, "starts another pipeline (trigger)", "AVP runs no downstream pipeline: run `avp import-ci` in that project");
             continue;
@@ -923,6 +950,45 @@ fn gitlab(file: &str, doc: &Yaml, ci: &mut Ci) {
             ci.note(&at, "publishes (a package, an image, a release)", "a full suite must not publish: keep this job in GitLab, started from a tag on a mirrored commit");
             continue;
         }
+        if job["when"].as_str() == Some("on_failure") {
+            said.push(("on_failure", String::new(), id.clone()));
+            continue;
+        }
+        if job["stage"].as_str() == Some(".post") {
+            said.push(("post", String::new(), id.clone()));
+            continue;
+        }
+        let runner_tags = texts(&job["tags"]);
+        if !runner_tags.is_empty() {
+            said.push(("tags", runner_tags.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", "), id.clone()));
+        }
+        if job["needs"].as_vec().is_some_and(|n| !n.is_empty()) || job["dependencies"].as_vec().is_some_and(|d| !d.is_empty()) {
+            said.push(("needs", String::new(), id.clone()));
+        }
+        if !job["artifacts"].is_badvalue() {
+            said.push(("artifacts", String::new(), id.clone()));
+        }
+        if let Some(g) = text(&job["resource_group"]) {
+            said.push(("resource_group", g, id.clone()));
+        }
+        if let Some(t) = text(&job["timeout"]) {
+            said.push(("timeout", t, id.clone()));
+        }
+        if !job["retry"].is_badvalue() {
+            said.push(("retry", String::new(), id.clone()));
+        }
+        if job["allow_failure"].is_hash() {
+            said.push(("exit_codes", String::new(), id.clone()));
+        }
+        if !job["cache"].is_badvalue() || !pick("cache").is_badvalue() {
+            said.push(("cache", String::new(), id.clone()));
+        }
+        if job["when"].as_str() == Some("always") {
+            said.push(("always", String::new(), id.clone()));
+        }
+        if changes_unsaid {
+            said.push(("changes", String::new(), id.clone()));
+        }
         if let Some(image) = image_of(&job, &pick("image")) {
             let (name, tag) = match image.rsplit_once(':').filter(|(_, t)| !t.contains('/')) {
                 Some((n, t)) => (n.to_string(), t.to_string()),
@@ -946,10 +1012,41 @@ fn gitlab(file: &str, doc: &Yaml, ci: &mut Ci) {
         known.extend(matrix.iter().flatten().map(|(k, _)| k.clone()));
         let script = lines.join("\n").replace("${CI_PROJECT_DIR}", "$PWD").replace("$CI_PROJECT_DIR", "$PWD");
         let secrets = var_notes(&script, &known.iter().map(|k| (k.clone(), String::new())).collect::<Vec<_>>(), &at, false, ci);
-        let tolerate = job["allow_failure"].as_bool() == Some(true);
+        let tolerate = job["allow_failure"].as_bool() == Some(true) || (!runnable.is_empty() && runnable.iter().all(|r| r["allow_failure"].as_bool() == Some(true)));
         let clock = if schedule { vec![GITLAB_AT.to_string()] } else { vec![] };
-        ci.checks.push(Job { at, stem: "gitlab".into(), id, scripts: vec![Script { text: script, dir: None, env: vec![], tolerate, own_shell: false }], env: vars, services, matrix, matrix_env: true, secrets, clock, clock_only: schedule });
+        ci.checks.push(Job { at, stem: "gitlab".into(), id, scripts: vec![Script { text: script, dir: None, env: vec![], tolerate, own_shell: false }], env: vars, services, matrix, matrix_env: true, secrets, clock, clock_only: schedule, inputs });
     }
+    let mut groups: Vec<(&str, String, Vec<String>)> = Vec::new();
+    for (what, detail, id) in said {
+        match groups.iter_mut().find(|g| g.0 == what && g.1 == detail) {
+            Some(g) => g.2.push(id),
+            None => groups.push((what, detail, vec![id])),
+        }
+    }
+    for (what, d, ids) in groups {
+        let jobs = named(&ids);
+        let v = |one: &'static str, many: &'static str| if ids.len() == 1 { one } else { many };
+        let (said, todo) = match what {
+            "tags" => (format!("{jobs} {} on runners tagged {d}", v("runs", "run")), "AVP's workers take any proof and any shard: run `avp worker` only on machines that can run them all (docker, the runtimes), or keep these jobs in GitLab".to_string()),
+            "needs" => (format!("{jobs} {} for other jobs (`needs`, `dependencies`) and {} their artifacts", v("waits", "wait"), v("takes", "take")), "a full suite's shards run side by side and hand no file over: each builds what it uses (`keep` holds a build from one run to the next)".into()),
+            "artifacts" => (format!("{jobs} {} artifacts", v("keeps", "keep")), "AVP keeps each step's and each shard's log; a file to keep goes in the shard's `artifacts`, and such a shard runs every time, never reused".into()),
+            "resource_group" => (format!("{jobs} {} one at a time (`resource_group: {d}`)", v("runs", "run")), format!("a full suite's shards run side by side: take the lock in the command (`flock /tmp/{d}.lock ...`), or keep {} in GitLab", v("this job", "these jobs"))),
+            "timeout" => (format!("{jobs} {} after {d} (`timeout`)", v("stops", "stop")), "AVP stops no shard on a clock: wrap its command (`timeout 3600 ...`)".into()),
+            "retry" => (format!("{jobs} {} again when red (`retry`)", v("runs", "run")), "a red full suite runs once more by itself, and green then is flaky, not red: nothing to add".into()),
+            "exit_codes" => (format!("{jobs} may fail with some exit codes (`allow_failure: exit_codes`)"), "a shard is red on any failure: let its command end green on those codes".into()),
+            "cache" => (format!("{jobs} {} a cache (`cache`)", v("keeps", "keep")), "a proof folder keeps the folders `keep` names from one proof to the next: name the cached folders there".into()),
+            "always" => (format!("{jobs} {} whatever the other jobs did (`when: always`)", v("runs", "run")), "a shard runs beside the others and knows nothing of their result: AVP tells a red suite itself (`[notify]`)".into()),
+            "on_failure" => (format!("{jobs} {} when another job fails (`when: on_failure`)", v("runs", "run")), "left out: AVP tells a red suite itself (`[notify]`) and keeps each shard's log".into()),
+            "post" => (format!("{jobs} {} after every other (`stage: .post`)", v("runs", "run")), "left out: a shard runs beside the others, never after them; AVP tells a red suite itself (`[notify]`) and keeps each shard's log".into()),
+            _ => (format!("{jobs} {} on some changes only (`rules: changes`), in a way `inputs` cannot say", v("runs", "run")), format!("{} in every full suite: give the shard `inputs`, the paths it reads, and a green run stands until one changes", v("it runs", "they run"))),
+        };
+        ci.note(file, said, todo);
+    }
+}
+
+/// The paths of a GitLab rule's `changes` (or of `only:`): a list, or `{ paths: [...] }`.
+fn changes_of(y: &Yaml) -> Vec<String> {
+    if y["changes"].is_hash() { texts(&y["changes"]["paths"]) } else { texts(&y["changes"]) }
 }
 
 /// A job's `image:` (a name, or `{ name: ... }`), else the file's.
@@ -1129,7 +1226,7 @@ static TOOL: LazyLock<Regex> = LazyLock::new(|| re(r"^(sudo )?(apt(-get)?|yum|dn
 static INSTALL: LazyLock<Regex> = LazyLock::new(|| re(r"^((npm|pnpm) (ci|install|i)|bun install|(python3? -m )?pip3? install|poetry install|uv sync|uv pip install|pipenv (install|sync)|go mod download|composer install)\b|^yarn( install)?( +-[-\w=.]+)*$|^bundle( install)?( +-[-\w=./]+)*$"));
 static TYPECHECK: LazyLock<Regex> = LazyLock::new(|| re(r"\b(tsc|vue-tsc|svelte-check|mypy|pyright|basedpyright|typecheck|type-check|check-types)\b|cargo check|go vet"));
 static LINT: LazyLock<Regex> = LazyLock::new(|| re(r"\b(eslint|biome|lint|ruff|flake8|pylint|clippy|golangci-lint|gofmt|rubocop|stylelint|prettier|black|isort|shellcheck|ktlint)\b|cargo fmt|format:check"));
-static TEST: LazyLock<Regex> = LazyLock::new(|| re(r"\b(test|vitest|jest|mocha|ava|pytest|tox|nox|rspec|phpunit|nextest|coverage)\b|\bverify\b|gradlew? .*\bcheck\b"));
+static TEST: LazyLock<Regex> = LazyLock::new(|| re(r"\b(test|unittest|vitest|jest|mocha|ava|pytest|tox|nox|rspec|phpunit|nextest|coverage)\b|\bverify\b|gradlew? .*\bcheck\b"));
 
 /// A command without the `VAR=value` it starts with.
 fn bare(part: &str) -> &str {
@@ -1141,10 +1238,17 @@ fn bare(part: &str) -> &str {
     c
 }
 
+/// Commands that move files about or set the shell up: never a check, whatever their arguments
+/// say. `mkdir -p test-out` made three proof steps of a CI that kept its logs there.
+const SHELL_CHORES: &[&str] = &["mkdir", "rm", "cp", "mv", "touch", "chmod", "chown", "ln", "cat", "ls", "tee", "set", "sleep", "true", "false", ":", "unset", "wait", "trap", "exit", "seq", "date"];
+
 fn kind(part: &str) -> Kind {
     let c = bare(part);
+    if let Some(d) = docker_run(c) {
+        return inner_kind(&d.inner);
+    }
     let first = c.split_whitespace().next().unwrap_or("");
-    if ["", "test", "[", "[[", "echo", "printf", "cd", "export", "if", "then", "else", "fi", "for", "do", "done"].contains(&first) {
+    if ["", "test", "[", "[[", "echo", "printf", "cd", "export", "if", "then", "else", "fi", "for", "do", "done"].contains(&first) || SHELL_CHORES.contains(&first) {
         Kind::Other
     } else if TOOL.is_match(c) {
         Kind::Tool
@@ -1161,6 +1265,116 @@ fn kind(part: &str) -> Kind {
     } else {
         Kind::Other
     }
+}
+
+/// What a container a CI wraps its commands in runs, by its commands: a test when one of them
+/// tests, else a typecheck, else a lint. An install or a tool is the container's own business, and
+/// an end-to-end run stays out of the proofs.
+fn inner_kind(text: &str) -> Kind {
+    let parts: Vec<&str> = text.split(['\n', ';']).flat_map(split_and).collect();
+    if parts.iter().any(|p| SLOW.is_match(bare(p))) {
+        return Kind::Other;
+    }
+    let kinds: Vec<Kind> = parts.iter().map(|p| kind(p)).collect();
+    [Kind::Test, Kind::Typecheck, Kind::Lint].into_iter().find(|k| kinds.contains(k)).unwrap_or(Kind::Other)
+}
+
+/// A `docker run` a CI runs its commands in, first in the command or after a wrapper's words
+/// (`timeout 600`, `guard.py run --`): many self-hosted runners have docker and nothing else.
+struct DockerRun {
+    image: String,
+    network: Option<String>,
+    /// Left running (`-d`): a database the job starts, not a check. Its `inner` is empty.
+    detach: bool,
+    /// What runs in it: the script of `sh -c "..."`, else its command.
+    inner: String,
+}
+
+fn docker_run(c: &str) -> Option<DockerRun> {
+    static AT: LazyLock<Regex> = LazyLock::new(|| re(r"(^|\s)docker\s+(container\s+)?run\s"));
+    const VALUE: &[&str] = &["-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir", "--network", "--net", "--network-alias", "--name", "-u", "--user", "--entrypoint", "--mount", "-p", "--publish", "--expose", "--add-host", "--cpus", "-c", "--cpu-shares", "--cpuset-cpus", "-m", "--memory", "--memory-swap", "--platform", "--pull", "-l", "--label", "--label-file", "--tmpfs", "--device", "--ipc", "--pid", "--uts", "--userns", "--cgroupns", "--shm-size", "--ulimit", "--cap-add", "--cap-drop", "--security-opt", "--runtime", "--gpus", "-h", "--hostname", "--dns", "--link", "--volumes-from", "--log-driver", "--log-opt", "--restart", "--stop-timeout", "--stop-signal", "--health-cmd", "--health-interval", "--health-retries", "--health-timeout", "--health-start-period", "--cidfile", "--group-add", "--sysctl", "--storage-opt", "--pids-limit", "--isolation"];
+    let m = AT.find(c)?;
+    let w = words(&c[m.end()..]);
+    let (mut network, mut entrypoint, mut detach) = (None, None, false);
+    let mut i = 0;
+    while i < w.len() && w[i].starts_with('-') {
+        let (flag, mut value) = match w[i].split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (w[i].clone(), None),
+        };
+        if VALUE.contains(&flag.as_str()) && value.is_none() {
+            i += 1;
+            value = w.get(i).cloned();
+        }
+        match flag.as_str() {
+            "--network" | "--net" => network = value,
+            "--entrypoint" => entrypoint = value,
+            "-d" | "--detach" => detach = true,
+            f if !f.starts_with("--") && !VALUE.contains(&f) && f.contains('d') => detach = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    let image = w.get(i)?.clone();
+    let args = &w[i + 1..];
+    let end = args.iter().position(|a| ["|", "||", "&&", ";", "&"].contains(&a.as_str()) || a.starts_with('>') || a.starts_with("2>") || a.starts_with("1>")).unwrap_or(args.len());
+    let args = &args[..end];
+    let shell = |a: &String| ["sh", "bash", "ash", "/bin/sh", "/bin/bash", "/bin/ash"].contains(&a.as_str());
+    let inner = match (&entrypoint, args) {
+        _ if detach => String::new(),
+        (None, [sh, flag, script, ..]) if shell(sh) && flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c') => script.clone(),
+        (Some(e), _) => std::iter::once(e.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
+        _ => args.join(" "),
+    };
+    Some(DockerRun { image, network, detach, inner })
+}
+
+/// `$NAME` and `${NAME}` given their value where `vars` has one: what a command runs, to tell
+/// what it is (`docker run ... sh -c "$FE_CMD"` lints when FE_CMD is `pnpm lint`).
+fn with_vars(text: &str, vars: &[(String, String)]) -> String {
+    static VAR_AT: LazyLock<Regex> = LazyLock::new(|| re(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"));
+    VAR_AT
+        .replace_all(text, |c: &regex::Captures| {
+            let name = c.get(1).or(c.get(2)).map(|m| m.as_str()).unwrap_or("");
+            vars.iter().rev().find(|(k, v)| k == name && !v.contains('$')).map(|(_, v)| v.clone()).unwrap_or_else(|| c[0].to_string())
+        })
+        .to_string()
+}
+
+/// A CI command as a proof runs it: without the `| tee <file>` that kept its output (AVP keeps it,
+/// and the file's folder was one an earlier command of the job made), and, in a `docker run`,
+/// without the network the job made for containers of its own, which a proof does not start.
+fn proof_command(run: &str, script: &str) -> String {
+    static TEE: LazyLock<Regex> = LazyLock::new(|| re(r#"\s*\|\s*tee(\s+-a)?\s+("[^"]*"|'[^']*'|\S+)\s*$"#));
+    static NET: LazyLock<Regex> = LazyLock::new(|| re(r#"\s--net(work)?(=|\s+)("[^"]*"|'[^']*'|\S+)"#));
+    let mut run = TEE.replace(run, "").to_string();
+    if docker_run(bare(&run)).and_then(|d| d.network).is_some_and(|n| n.contains('$') || script.contains("docker network create")) {
+        run = NET.replace(&run, "").to_string();
+    }
+    run
+}
+
+/// A list of jobs as a note says it: "job `a`", "jobs `a`, `b` and `c`".
+fn named(ids: &[String]) -> String {
+    let q: Vec<String> = ids.iter().map(|i| format!("`{i}`")).collect();
+    match q.as_slice() {
+        [one] => format!("job {one}"),
+        [rest @ .., last] => format!("jobs {} and {last}", rest.join(", ")),
+        [] => String::new(),
+    }
+}
+
+/// `{a,b}` in a GitLab path pattern, as the patterns it stands for: AVP's have no braces.
+fn braces(p: &str) -> Vec<String> {
+    let Some(open) = p.find('{') else { return vec![p.to_string()] };
+    let Some(close) = p[open..].find('}').map(|c| open + c) else { return vec![p.to_string()] };
+    p[open + 1..close].split(',').flat_map(|alt| braces(&format!("{}{alt}{}", &p[..open], &p[close + 1..]))).collect()
+}
+
+/// The repo's files, from its root, as a tree holds them: what a shard's inputs must match.
+fn repo_files(top: &Path) -> Vec<String> {
+    let walker = ignore::WalkBuilder::new(top).hidden(false).git_ignore(true).require_git(false).filter_entry(|e| e.file_name() != ".git").build();
+    walker.flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())).filter_map(|e| e.path().strip_prefix(top).ok().map(|p| p.to_string_lossy().replace('\\', "/"))).collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1489,6 +1703,8 @@ struct Cmd {
     matrix: Vec<(String, String)>,
     /// The job's secrets it reads, itself or through the variables it gets.
     secrets: Vec<String>,
+    /// What names its step: the command, or in a container the command that makes it a check.
+    label: String,
 }
 
 /// The typecheck, lint and test commands of a job, its matrix's first combination filled in.
@@ -1500,19 +1716,27 @@ fn commands(job: &Job, plan: &Plan) -> Vec<Cmd> {
     // A red the CI tolerates is no proof's business.
     for s in job.scripts.iter().filter(|s| !s.tolerate) {
         let env: Vec<(String, String)> = env.iter().chain(&s.env).map(|(k, v)| (k.clone(), expand(v, Some(first)))).collect();
+        let vars: Vec<(String, String)> = env.iter().chain(&matrix).cloned().collect();
         for (_, parts) in walk(&expand(&s.text, Some(first)), s.dir.clone()) {
             for (cwd, part) in parts {
-                let kind = kind(&part);
+                let known = with_vars(&part, &vars);
+                let kind = kind(&known);
                 if !matches!(kind, Kind::Typecheck | Kind::Lint | Kind::Test) {
                     continue;
                 }
+                let label = match docker_run(bare(&known)) {
+                    Some(d) => d.inner.split(['\n', ';']).flat_map(split_and).find(|p| self::kind(p) == kind).unwrap_or(&part).trim().to_string(),
+                    None => proof_command(&part, &s.text),
+                };
+                let label = label.strip_suffix(" 2>&1").unwrap_or(&label).to_string();
                 let Some(run) = rewrite(&part, plan, cwd.as_deref()) else { continue };
+                let run = proof_command(&run, &s.text);
                 let run = match &cwd {
                     Some(d) => format!("cd {} && {run}", shq(d)),
                     None => run,
                 };
                 let secrets = job.secrets.iter().filter(|n| reads(&part, n) || env.iter().any(|(_, v)| reads(v, n))).cloned().collect();
-                out.push(Cmd { kind, part, run, env: env.clone(), matrix: matrix.clone(), secrets });
+                out.push(Cmd { kind, part, run, env: env.clone(), matrix: matrix.clone(), secrets, label });
             }
         }
     }
@@ -1578,15 +1802,20 @@ fn proof(top: &Path, ci: &Ci, plan: &Plan) -> Vec<(String, String, bool, Vec<Str
     };
     for kind in [Kind::Typecheck, Kind::Lint, Kind::Test] {
         for c in cmds.iter().filter(|c| c.kind == kind) {
-            let with_env = |run: &str, env: &[(String, String)]| match exports(env) {
-                Some(e) if kind == Kind::Test => format!("{e} && {run}"),
-                _ => run.to_string(),
+            // A test gets its job's variables, another check those its command reads (the image, the
+            // command a container runs).
+            let with_env = |run: &str, env: &[(String, String)]| {
+                let env: Vec<(String, String)> = env.iter().filter(|(k, _)| kind == Kind::Test || reads(run, k)).cloned().collect();
+                match exports(&env) {
+                    Some(e) => format!("{e} && {run}"),
+                    None => run.to_string(),
+                }
             };
             if let (Kind::Test, Some(related)) = (kind, related) {
                 if js_test(&c.part) {
                     match picked.iter_mut().find(|p| p.3) {
                         Some(p) => add(&mut p.4, &c.secrets),
-                        None => picked.push((kind, with_env(related, &c.env), c.part.clone(), true, c.secrets.clone())),
+                        None => picked.push((kind, with_env(related, &c.env), c.label.clone(), true, c.secrets.clone())),
                     }
                     continue;
                 }
@@ -1594,7 +1823,7 @@ fn proof(top: &Path, ci: &Ci, plan: &Plan) -> Vec<(String, String, bool, Vec<Str
             let run = with_env(&c.run, &[c.env.clone(), c.matrix.clone()].concat());
             match picked.iter_mut().find(|p| p.1 == run) {
                 Some(p) => add(&mut p.4, &c.secrets),
-                None => picked.push((kind, run, c.part.clone(), false, c.secrets.clone())),
+                None => picked.push((kind, run, c.label.clone(), false, c.secrets.clone())),
             }
         }
     }
@@ -1830,6 +2059,36 @@ fn toml_key(k: &str) -> String {
 }
 
 fn render(top: &Path, sources: &[String], ci: &mut Ci) -> String {
+    // The images a CI runs its checks in (`docker run`), and the jobs that start containers of
+    // their own: a database on a network the job makes.
+    let mut images = Vec::new();
+    let mut own = Vec::new();
+    for job in &ci.checks {
+        let mut starts = false;
+        for s in &job.scripts {
+            for line in lines_of(&expand(&s.text, None)) {
+                for part in split_and(&line) {
+                    let c = bare(part);
+                    starts |= ["docker network create", "docker compose up", "docker-compose up"].iter().any(|d| c.contains(d));
+                    match docker_run(c) {
+                        Some(d) if d.detach => starts = true,
+                        Some(d) if inner_kind(&with_vars(&d.inner, &job.env)) != Kind::Other => images.push(with_vars(&d.image, &job.env)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if starts {
+            own.push(job.at.clone());
+        }
+    }
+    for image in images.into_iter().filter(|i| !i.contains('$')) {
+        let (name, tag) = image.rsplit_once(':').filter(|(_, t)| !t.contains('/')).unwrap_or((&image, "latest"));
+        ci.tool(name, "image", vec![tag.to_string()]);
+    }
+    for at in own {
+        ci.note(&at, "starts containers of its own (`docker network create`, `docker run -d`)", "a proof runs its checks without them nor their network: declare them as `[[check.services]]`; the full suite runs the job as written, and no `after_script` removes them");
+    }
     let mut all = services(ci);
     for job in ci.checks.iter_mut() {
         wire(job, &mut all);
@@ -1871,6 +2130,9 @@ fn render(top: &Path, sources: &[String], ci: &mut Ci) -> String {
     if !all.is_empty() {
         t.push_str("# Its services run in containers: docker or podman on those machines.\n");
     }
+    if steps.iter().any(|s| docker_run(&s.1).is_some()) {
+        t.push_str("# Steps run in the CI's own `docker run`: docker on those machines (AVP Cloud's sandbox has none).\n");
+    }
     t.push_str("[check]\n");
     if !plan.setup.is_empty() {
         t.push_str(&format!("setup = {}\nsetup_keys = {}\nsetup_links = {}\n", q(&plan.setup.join(" && ")), list(&plan.keys), list(&plan.links)));
@@ -1909,7 +2171,17 @@ fn render(top: &Path, sources: &[String], ci: &mut Ci) -> String {
     // Each time of day the CI ran jobs on a clock, with the shards they became.
     let mut clock: Vec<(String, Vec<String>)> = Vec::new();
     let jobs = std::mem::take(&mut ci.checks);
+    let files = if jobs.iter().any(|j| !j.inputs.is_empty()) { repo_files(top) } else { vec![] };
     for job in &jobs {
+        let mut inputs = Vec::new();
+        for p in &job.inputs {
+            let pattern = crate::model::PathPattern::new(p);
+            if files.iter().any(|f| pattern.matches(f)) {
+                inputs.push(p.clone());
+            } else {
+                ci.note(&job.at, format!("`rules: changes` names `{p}`"), "no file of the repo matches it: left out of the shard's `inputs`");
+            }
+        }
         let run = shard_run(job, &plan);
         if run.iter().all(|l| l.starts_with("export ")) {
             ci.note(&job.at, "has no command left once its actions are set aside", "nothing of it runs in the full suite: add its commands to a shard if it needs some");
@@ -1921,6 +2193,9 @@ fn render(top: &Path, sources: &[String], ci: &mut Ci) -> String {
         names.push(name.clone());
         for matrix in shard_matrix(job, ci) {
             t.push_str(&format!("\n[[check.full_shards]]\nname = {}\nrun = {}\n", q(&name), q(&run)));
+            if !inputs.is_empty() {
+                t.push_str(&format!("inputs = {}\n", list(&inputs)));
+            }
             let mine: Vec<String> = job.services.iter().map(|s| s.name.clone()).collect();
             if !all.is_empty() && mine.len() != all.len() {
                 t.push_str(&format!("services = {}\n", list(&mine)));

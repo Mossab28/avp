@@ -184,6 +184,120 @@ What keeps it honest:
 
 `avp stats` counts the shards reused, the machine minutes they would have taken, and the misses.
 
+### Tests that run only when what they read changed
+
+A shard's `inputs` are written by hand, for a whole shard. The verdict registry needs no one to write
+anything: the runner of a step says, per test, what the test read, and AVP keeps each test's last
+green verdict keyed by it. A step or a shard that takes `{stale_tests}` then runs only the tests
+whose inputs changed:
+
+```toml
+[[check.full_shards]]
+name = "web"
+run = "cd apps/web && NODE_OPTIONS=\"--require $AVP_READS_NODE\" pnpm vitest run --passWithNoTests {stale_tests}"
+registry = "audit"      # every test runs, AVP counts what "on" would skip; "on" runs the stale ones
+```
+
+A test's key is everything its verdict hangs on: each file it read (a file gone counts too), each
+folder it listed (the names in it: a file added there changes the key), each path it looked for
+(there or not), the step's command as avp.toml writes it, the image, the setup, every lockfile and
+`patches/`, and what the runner read outside any test (its config: a change reruns every test of
+the step). A test is stale when its key on the tree differs from its last green one, when it has
+no green verdict (new, or red last time), or when a miss widened it; a test file no step knows yet,
+in a folder the step's runner searched, is stale too. `{stale_tests}` is them, root-relative paths
+space separated (vitest and jest take them as filters, pytest as arguments); `--passWithNoTests`
+keeps vitest green when a new file is another runner's (AVP then leaves it to that one).
+
+- `registry = "on"`: the stale tests run; none stale, the step or shard does not run (its output
+  says `registry: every test ... has a green verdict`). Until the registry has seen one run of every
+  test under the step's command, every test runs.
+- `registry = "audit"`: every test runs (`{stale_tests}` is empty), and AVP counts what `on` would
+  have skipped. A skipped test that went red is a miss.
+- `registry = "impact"`, for a proof's step that finds its own tests (vitest related, by name):
+  `{stale_tests}` adds, among the tests green under any step or shard of the registry, those whose
+  inputs on the task's tree differ from every content they were green on: the tests the change
+  reaches by what they read, imported or not (a test that reads a source file as text). A test with
+  no green verdict (red at the head, never run) is left to the full suite: in every proof, a test
+  red on the line would hold every task. The step always runs, needs no run of every test of its
+  own, and a step with `split` counts them in its jobs. Not for a shard of the whole suite (`on`).
+- `avp full` and `[[check.schedule]]` suites run every test of a shard in `on`, and audit it: the
+  night watch.
+- A miss is told (`registry.missed`, with the test and the step) and widens the registry by itself:
+  the test runs on every change until it is green on 10 changed keys. `avp stats` counts misses and
+  widened tests.
+- Without `registry`, what a runner reports still goes into the registry: switching on later
+  starts from what it learned.
+
+Every proof and every suite feeds it as it ends, on the server or a worker. A verdict counts
+wherever the same test meets the same content: green in a task's proof, under that step's command,
+the test is green for the full shards that run it after the landing, and green in a full suite, it
+is green for the next proofs. With every step and shard in `on`, the suite after a batch of landings
+runs only what the batch's proofs did not run on the tree that landed. A step without `registry` lends
+its verdicts all the same, as long as its runner reports what each test read. `avp stats` says what it
+knows, what it would save (audit) or saved (on), and what it missed; `avp tests --reads <test>`
+(`avp_test_reads`) says what a test reads, whether the head would run it, and which input changed.
+
+How a runner reports: AVP gives each step `AVP_READS`, an empty folder, `AVP_READS_ROOT`, the step's
+folder, and `AVP_READS_NODE`, the Node adapter. The runner writes JSON objects into files of
+`AVP_READS` (any name; one object per line, or one per file); several may name one test, and add up:
+
+```json
+{"test": "apps/web/src/cart.test.ts", "files": ["apps/web/src/cart.ts"], "dirs": ["apps/web/fixtures"],
+ "stats": ["apps/web/src/cart.tsx"], "spawned": [{"program": "helm", "cwd": "deploy"}],
+ "inputs": ["deploy/chart/"], "passed": true, "seconds": 1.2}
+```
+
+`test` is the test's file, `null` for what the runner read outside any test; paths are
+relative to `AVP_READS_ROOT` or absolute under it, anything else (node_modules, the system) is
+left out, the lockfiles stand for it. `files` were read, `dirs` listed, `stats` looked for.
+`spawned` names the programs a test ran that report nothing themselves, with the folder they ran in
+(`null`: outside the step's folder, where they read nothing of the tree): AVP takes the test as
+reading everything under that folder, unless it says what it reads in `inputs` (a folder ends with
+`/`). `passed` and `seconds` are optional: AVP otherwise reads them from the runner's output (vitest's
+`✓ path 340ms`, jest's `PASS path`), and a green step is green for each of its tests. A test file
+printed more than once (a runner that runs its reds again, alone or at real time, after a first pass
+that does not decide) takes its last line in a step that ends green, the runner settled it; in a step
+that ends red, red once is red.
+
+The Node adapter: `NODE_OPTIONS="--require $AVP_READS_NODE"` on the step's command. Every Node
+process of the step loads it (the runner, its workers and threads, the Node processes a test starts),
+and it reports fs reads, folder listings and lookups, the modules Vitest runs for each file, the
+modules Node loads, and the programs started. It knows the test from Vitest's worker, from
+`AVP_READS_TEST` (a child process inherits it), from the test file a process was started on (`node
+--test`), or from a runner that calls `globalThis.__avpReads.test(id)`. With Vitest's `isolate: false`
+(the code loaded once per worker), a file that imports a module an earlier file ran counts that
+module's whole tree of imports, and what it read as it ran, as read. A program that is not Node
+(git, helm, a shell script) is not seen: the test that started it reads everything under its folder,
+unless it calls `globalThis.__avpReads?.inputs("deploy/helm/")`. Jest runs each file in a context
+of its own that the adapter does not see into: its reads come with no test, and the registry keys
+nothing (every test runs, as without it). What no read says (the date, the network, a service) is not in a key: `audit`, the
+scheduled suites and the misses are how AVP finds out.
+
+Rust needs no adapter. `cargo test` prints the test binary it runs (`Running tests/api.rs
+(target/debug/deps/api-1a2b)`) and how it ended (`test result:`), and rustc wrote beside each binary
+its dep-info, the source files that went into it (`include_str!` and `include_bytes!` files too; not
+what a procedural macro reads, as `sqlx::migrate!` its folder: the audits and the full suite are how
+AVP finds out). A step whose runner wrote nothing into `AVP_READS` and whose output has those lines reports
+itself: each test binary is a test, named by its root (`crates/db/src/lib.rs` for a crate's unit tests,
+`crates/db/tests/repo.rs` for a file of `tests/`), reading its own sources and those of every crate of
+the workspace it builds on through a path dependency (dev ones for its own package only), with their
+Cargo.toml. A crate with a `build.rs` counts as read whole: a build script reads what it tells cargo,
+out of AVP's sight. `{stale_cargo}` gives the stale ones back to cargo as its selection:
+
+```toml
+[[check.steps]]
+name = "cargo test"
+run = "cargo test {stale_cargo}"   # -p db -p server --lib --test repo --test api, or nothing: all
+registry = "on"
+```
+
+Cargo applies a selection to every package named, so a package's unit tests run when another's are
+stale: more than needed, never less. The step must not pass `--quiet` (it hides the `Running` lines),
+and cargo must build in the step's folder (a `cargo test` inside a container with the folder mounted
+elsewhere names paths AVP cannot place: nothing is keyed, every test runs). Doc tests are not keyed:
+a selection leaves them out, and they run whenever every test does (`audit`, `avp full`, the
+scheduled suites).
+
 A full suite, or one of its `full_shards`, that goes red runs once more on the same tree: a browser
 that did not start or a test that fails under load is not the position's fault. Green the second
 time, the position's full suite is flaky: it counts as green for `avp promote` and `follow`, never
@@ -277,7 +391,8 @@ A `github_workflow` deploy keeps GitHub for the deploy alone, for a team that do
 deploy yet: it is carried out by AVP's bridge to GitHub, inside `avp serve` when the
 server has `AVP_GITHUB_BRIDGE=1` and a `GH_TOKEN` (or `GITHUB_TOKEN`) that may run the workflows,
 approve their environments and write commit statuses. `[github] repo` names the repo on GitHub, and
-`branch` the one workflows are dispatched on (the mirror's, `main` by default). Every 30 seconds,
+`branch` the one workflows are dispatched on (the mirror's, `main` by default). At once when a full
+suite ends or a position is promoted, and every 30 seconds for what it follows,
 for each promotion still on its way, the bridge dispatches the workflow on that branch with its
 `inputs` (`{git}` the position's commit, `{position}` its number; a position the mirror has not
 written yet waits for its commit), finds its run and records it: `deploy.dispatched`, with the run's
@@ -503,7 +618,7 @@ approval, a deploy is done, failed or stalled (an environment with no deploy mov
 
 `text` is what Slack shows (Mattermost and Google Chat read it too, Discord at its `/slack` URL);
 `event` is the kind of AVP event (`line.red`, `line.reverted`, `task.landed`,
-`task.awaiting_approval`, `env.moved`, `env.failed`), with `env` for the last two, and for
+`task.awaiting_approval`, `env.moved`, `env.failed`, `budget.exceeded`, `worker.outdated`), with `env` for the last two, and for
 `line.reverted` `by` (the revert's position) and `shard` (the one that was red). Each post is tried
 4 times over half a minute, on a thread of its own: a webhook that does not answer never holds the
 line. A task that waits for a person is told once per proof, however many times its agent lands
@@ -549,7 +664,20 @@ avp import-ci --keep-github   # GitHub's deploy workflows stay there, dispatched
   or Python version) runs once, on the machine that proves.
 - From those jobs, the install becomes the setup, and the typecheck, the lint and the tests the
   proof, as `avp up` would write them: vitest and jest run the tests related to the task's files,
-  Python tools run from the setup's virtualenv. End-to-end tests stay in the full suite.
+  Python tools run from the setup's virtualenv. End-to-end tests stay in the full suite. A command
+  that only makes a folder or moves files (`mkdir -p test-out`) is no check, whatever its words.
+- A check a job runs in `docker run` (runners with docker and nothing else) is a check too, by
+  what the container runs (`sh -c "...; cargo test"`, a variable of the job such as `$FE_CMD`
+  read for its value). The proof runs the CI's own `docker run`, with the variables it reads,
+  without the `| tee` into a log folder of the job and without a network the job made for
+  containers of its own: those are listed, to declare as `[[check.services]]`. The images go in
+  the list at the top, and the machines that prove need docker (AVP Cloud's sandbox has none).
+- GitLab's `rules: changes` (or `only: changes`) become the shard's `inputs`
+  ([above](#your-checks-your-environments)): a green run stands until one of those paths changes.
+  `{a,b}` is read, a pattern no file of the repo matches is left out and listed. What GitLab
+  does that avp.toml has no place for is listed with the jobs that do it: runner `tags`, `needs`
+  and their artifacts, `artifacts`, `resource_group`, `timeout`, `retry`, `cache`, `when:
+  always`. A `.post` job and a `when: on_failure` one are left out: AVP tells a red suite itself.
 - A deploy job (an `environment:`, or a name that says deploy) becomes `[envs.<name>]` with a `run`
   deploy AVP carries out itself: the job's shell steps in order, after those of the jobs it
   `needs`, a step with its own `working-directory` or `env` in a subshell, `${{ github.sha }}` (or
@@ -792,6 +920,15 @@ shard of the full suite, runs its steps with the same code the server would, and
 one no worker claims in time, the server runs itself. Without `AVP_WORKERS=1` the server proves
 everything itself. Give workers the server's `AVP_TOKEN` or an admin's own (below): a job carries
 the secrets its steps name.
+
+A worker says its version when it claims. The server hands no proof to a worker that says none (one
+from before workers said it) nor to one more than a release line behind its own (a 0.7 server takes
+0.6 and 0.7 workers, so a rolling upgrade goes on): the claim answers why, and the worker prints it.
+A worker that reads a repo's avp.toml as unknown where the server reads it (a setting newer than
+the worker) gives the proof back to another worker, or the server, rather than turning it red; from
+then on, workers of that version get none of that repo's proofs (`worker.outdated`, to the
+webhooks too). `avp stats` lists the versions of the workers that claimed in its window, with the
+claims refused. Upgrade workers with the server: the same image, or install.sh.
 
 Everyone runs `avp up` in their own checkout with `AVP_SERVER` set to the team's server, a plain
 address, and the secret in `AVP_TOKEN`: their own token on a server with accounts (below), or the
@@ -1092,6 +1229,26 @@ numbers, never the token; a new save replaces it): AVP Live's Overview and Stats
 labeled "before AVP", `avp stats` adds it as a last row, and `GET /repos/{repo}/before` reads it.
 Without it, AVP Live compares to the same window just before.
 
+### Budgets
+
+What was made fast stays fast only if someone hears when it is no longer. `[budget]` sets what must
+hold, each a median over a day:
+
+```toml
+[budget]
+proof_s = 60                  # a task's proof, end to end (its wait for a machine included)
+to_staging_s = 300            # a landing to staging serving it: to_<env>_s for any environment
+full_s = 400                  # a landing to its full suite's verdict
+machine_min_per_landing = 2   # the proofs' and full suites' machine minutes over the landings
+```
+
+The server measures them every 10 minutes from what it records anyway. A budget over raises
+`budget.exceeded` (to the webhooks of `[notify]` too) once a day, not at every landing, with its
+figure and the part of the chain that grew most against the week before: the wait for a machine,
+the setup, a step, a shard of the full suite, the full suite, the promotion after it, the deploy.
+Those parts are the names the proofs, suites and deploys carry: no list to keep. `avp stats` shows
+each budget as the last day of its window measures it, and AVP Live's Overview the ones over.
+
 "Missed by the proof" counts the full suites red in the window: positions whose proof was green and
 whose whole suite was not. It is the guard of `[check] auto_skip`: when it grows from the window as
 long just before, `avp stats` says so, with how many test files are out of the proofs, and `avp
@@ -1101,6 +1258,12 @@ tests` names them.
 files that cost the most machine time, those red then green again (flaky), those that never failed
 in 20 runs or more, and the files `auto_skip` leaves out of the proofs now, each with the time it
 left and its green runs since.
+
+"Verdict registry" ([Tests that run only when what they read changed](#tests-that-run-only-when-what-they-read-changed))
+counts the tests it knows and those green on what they read; in `audit`, the test runs it would
+not have run and the machine minutes they took; in `on`, those it did not run; and the misses, with
+the tests a miss makes run on every change. `avp tests --reads <test>` (`GET
+/repos/{repo}/registry?test=`, the MCP tool `avp_test_reads`) says what one test reads.
 
 AVP Live and agents read the same numbers: `GET /repos/{repo}/stats?since=&until=` (each an RFC3339
 time, a date, or `48h`) and the MCP tool `avp_stats`.

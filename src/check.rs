@@ -237,7 +237,8 @@ pub struct CheckConfig {
     pub keep: Vec<String>,
     /// Steps run on every candidate, in order. `{files}` expands to the task's code files,
     /// `{all_files}` to every file the task leaves in the tree, `{skip_files}` to the test files
-    /// `auto_skip` leaves out of the proofs.
+    /// `auto_skip` leaves out of the proofs, `{stale_tests}` to the tests the verdict registry says
+    /// must run (`registry = "on"`; nothing otherwise, every test).
     #[serde(default)]
     pub steps: Vec<ConfiguredStep>,
     /// The whole suite, run after a landing, never before.
@@ -313,7 +314,7 @@ impl CheckConfig {
     /// `full` alone. Empty: there is no suite.
     pub fn shards(&self) -> Vec<Shard> {
         if self.full_shards.is_empty() {
-            return self.full.iter().map(|run| Shard { name: "full".into(), run: run.clone(), env: vec![], services: None, secrets: vec![], artifacts: vec![], retry: None, inputs: vec![], reuse: Reuse::Off, reuse_hours: REUSE_HOURS, whole_when: vec![] }).collect();
+            return self.full.iter().map(|run| Shard { name: "full".into(), run: run.clone(), env: vec![], services: None, secrets: vec![], artifacts: vec![], retry: None, inputs: vec![], reuse: Reuse::Off, reuse_hours: REUSE_HOURS, whole_when: vec![], registry: RegistryMode::Off }).collect();
         }
         let mut out = Vec::new();
         for s in &self.full_shards {
@@ -325,7 +326,7 @@ impl CheckConfig {
             for combo in combos {
                 let name = if combo.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, combo.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) };
                 let env = combo.iter().map(|(k, v)| (matrix_var(k), v.to_string())).collect();
-                out.push(Shard { name, run: s.run.clone(), env, services: s.services.clone(), secrets: s.secrets.clone(), artifacts: s.artifacts.clone(), retry: s.retry.clone(), inputs: s.inputs.clone(), reuse: s.reuse.unwrap_or_default(), reuse_hours: s.reuse_hours.unwrap_or(REUSE_HOURS), whole_when: s.whole_when.clone() });
+                out.push(Shard { name, run: s.run.clone(), env, services: s.services.clone(), secrets: s.secrets.clone(), artifacts: s.artifacts.clone(), retry: s.retry.clone(), inputs: s.inputs.clone(), reuse: s.reuse.unwrap_or_default(), reuse_hours: s.reuse_hours.unwrap_or(REUSE_HOURS), whole_when: s.whole_when.clone(), registry: s.registry });
             }
         }
         out
@@ -360,6 +361,14 @@ impl CheckConfig {
         let mut names = BTreeSet::new();
         for s in self.shards() {
             anyhow::ensure!(names.insert(s.name.clone()), "two shards of the whole suite are named {:?}", s.name);
+        }
+        let on = self.steps.iter().map(|s| (&s.name, &s.run, s.registry)).chain(self.full_shards.iter().map(|s| (&s.name, &s.run, s.registry)));
+        for (name, run, registry) in on {
+            anyhow::ensure!(registry != RegistryMode::On || run.contains("{stale_tests}") || run.contains("{stale_cargo}"), "{name:?} has registry = \"on\" and its command never reads `{{stale_tests}}` (or `{{stale_cargo}}`, cargo's): it would run every test anyway (`audit` runs them all and says what `on` would skip)");
+            anyhow::ensure!(registry != RegistryMode::Impact || run.contains("{stale_tests}") || run.contains("{stale_cargo}"), "{name:?} has registry = \"impact\" and its command never reads `{{stale_tests}}` (or `{{stale_cargo}}`): the tests the change reaches would not be named to it");
+        }
+        for s in &self.full_shards {
+            anyhow::ensure!(s.registry != RegistryMode::Impact, "the shard {:?} has registry = \"impact\", a mode for a proof's step that finds its own tests: a shard of the whole suite takes \"on\"", s.name);
         }
         for s in &self.steps {
             let Some(n) = s.parts else { continue };
@@ -427,6 +436,32 @@ pub struct FullShard {
     /// only ever judge the files that change after it.
     #[serde(default)]
     pub whole_when: Vec<String>,
+    /// The verdict registry (src/registry.rs), as a step's `registry`.
+    #[serde(default)]
+    pub registry: RegistryMode,
+}
+
+/// `registry` of a step or a shard: whether it runs only the tests whose inputs changed. What its
+/// runner reports goes into the registry whatever it says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryMode {
+    /// `{stale_tests}` names nothing: every test runs.
+    #[default]
+    Off,
+    /// Every test runs, and AVP counts what `on` would have skipped, and tells a skipped test that
+    /// went red (`registry.missed`).
+    Audit,
+    /// `{stale_tests}` names the tests whose inputs changed, that have no green verdict, or that a
+    /// miss widened; none: the step does not run. A suite a person or a schedule starts runs them
+    /// all, and audits.
+    On,
+    /// For a proof's step that finds its own tests (by imports, by name): `{stale_tests}` adds,
+    /// among the tests green under any step or shard, those whose inputs differ here from every
+    /// content they were green on (the tests the change reaches by what they read, imported or
+    /// not). One with no green verdict is the full suite's. The step always runs: it needs no run
+    /// of every test of its own.
+    Impact,
 }
 
 /// A shard's `reuse`.
@@ -483,6 +518,7 @@ pub struct Shard {
     pub reuse: Reuse,
     pub reuse_hours: u64,
     pub whole_when: Vec<String>,
+    pub registry: RegistryMode,
 }
 
 impl Shard {
@@ -724,6 +760,10 @@ pub struct ConfiguredStep {
     /// kept with the proof for 14 days: a coverage report, Playwright's traces, screenshots.
     #[serde(default)]
     pub artifacts: Vec<String>,
+    /// `"audit"` or `"on"`: the verdict registry decides which of its tests run (`{stale_tests}`).
+    /// `"impact"`: it names the tests the change reaches, beside the ones the step finds itself.
+    #[serde(default)]
+    pub registry: RegistryMode,
 }
 
 /// What one part spent before its first step, as `check_steps` measured it on this thread: the
@@ -828,6 +868,10 @@ pub struct Part {
     /// its package) goes red in the proof, before the landing. A worker from before ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also_files: Vec<String>,
+    /// By step (`full` for a shard's command): the tests `{stale_tests}` names, the registry's
+    /// stale ones; empty, the step does not run. A step not here gets nothing: every test runs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stale: BTreeMap<String, Vec<String>>,
 }
 
 impl Part {
@@ -859,6 +903,33 @@ pub struct AvpConfig {
     /// What `avp serve` takes in from Git while a team moves over.
     #[serde(default)]
     pub git: GitConfig,
+    /// What must stay fast once it was made fast: `budget.exceeded` when a day's median grows past it.
+    #[serde(default)]
+    pub budget: BudgetConfig,
+}
+
+/// `[budget]` in avp.toml, each a median over a day that the server checks (src/cloud/budget.rs):
+/// `proof_s` (a task's proof, end to end), `full_s` (a landing to its full suite's verdict),
+/// `to_<env>_s` (a landing to its environment serving it: `to_staging_s`), and
+/// `machine_min_per_landing` (the proofs' and full suites' machine minutes over the landings).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(try_from = "BTreeMap<String, f64>")]
+pub struct BudgetConfig(pub BTreeMap<String, f64>);
+
+impl TryFrom<BTreeMap<String, f64>> for BudgetConfig {
+    type Error = String;
+    fn try_from(all: BTreeMap<String, f64>) -> Result<Self, String> {
+        for (name, limit) in &all {
+            let env = name.strip_prefix("to_").and_then(|n| n.strip_suffix("_s")).is_some_and(|e| !e.is_empty());
+            if !(env || ["proof_s", "full_s", "machine_min_per_landing"].contains(&name.as_str())) {
+                return Err(format!("[budget] {name}: the budgets are proof_s, full_s, to_<env>_s (to_staging_s) and machine_min_per_landing"));
+            }
+            if !(limit.is_finite() && *limit > 0.0) {
+                return Err(format!("[budget] {name} = {limit}: a budget is more than 0"));
+            }
+        }
+        Ok(Self(all))
+    }
 }
 
 /// `[github]` in avp.toml, read by the bridge inside `avp serve` (AVP_GITHUB_BRIDGE=1).
@@ -1051,7 +1122,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 /// Lays `tree` out in `dir` as a fresh checkout would hold it, reusing what is already there: a
 /// file is written again only if its blob differs or a step changed it since, and whatever is not
 /// in the tree goes (an earlier proof's outputs, a file the tree no longer has). The setup's links,
-/// named in `keep`, stay, and so do AVP's own `.avp-*` files at the top.
+/// named in `keep`, stay. What AVP records of the folder lies beside it, never in it.
 pub fn materialize(objects: &Objects, tree: &Tree, dir: &Path, keep: &[String]) -> Result<()> {
     if let Some(bad) = tree.keys().find(|p| !safe_path(p)) {
         anyhow::bail!("a path outside the candidate: {bad:?}");
@@ -1060,7 +1131,7 @@ pub fn materialize(objects: &Objects, tree: &Tree, dir: &Path, keep: &[String]) 
         anyhow::bail!("a path that goes through a symbolic link: {bad:?}");
     }
     fs::create_dir_all(dir)?;
-    let marker = dir.join(".avp-laid");
+    let marker = beside(dir, "laid");
     let previous: BTreeMap<String, Laid> = fs::read(&marker).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut dirs = std::collections::HashSet::new();
     for p in tree.keys() {
@@ -1091,6 +1162,15 @@ pub fn materialize(objects: &Objects, tree: &Tree, dir: &Path, keep: &[String]) 
     Ok(())
 }
 
+/// A file AVP keeps about the folder `dir`, beside it: a step finds in its folder the candidate's
+/// files and nothing of AVP's, as on a fresh checkout. A project's test that listed the files of its
+/// checkout went red on `.avp-laid` and `.avp-linked` when they lay at the top.
+pub fn beside(dir: &Path, what: &str) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(format!(".{what}"));
+    PathBuf::from(name)
+}
+
 /// Removes from `dir`/`rel` what is neither in `tree` nor a folder on the way to it, but `keep`.
 fn sweep(dir: &Path, rel: &str, tree: &Tree, dirs: &std::collections::HashSet<&str>, keep: &[String]) -> Result<()> {
     // A folder of the tree a step left read-only (a test stopped before it gave the mode back) is
@@ -1107,7 +1187,7 @@ fn sweep(dir: &Path, rel: &str, tree: &Tree, dirs: &std::collections::HashSet<&s
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
         let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-        if (rel.is_empty() && name.starts_with(".avp-")) || keep.iter().any(|k| *k == name || *k == path) {
+        if keep.iter().any(|k| *k == name || *k == path) {
             continue;
         }
         let is_dir = entry.file_type()?.is_dir();
@@ -1537,6 +1617,10 @@ pub struct KeptStep {
     /// The pack, base64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack: Option<String>,
+    /// What each test read, when the step's runner wrote it into AVP_READS: the verdict registry
+    /// takes it once the proof is back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<crate::registry::StepReads>,
 }
 
 /// What a step's pack holds, and what it could not.
@@ -1595,6 +1679,9 @@ impl Kept {
         if let Some(a) = &step.artifacts {
             fs::write(dir.join("artifacts.json"), serde_json::to_vec(a)?)?;
         }
+        if let Some(r) = &step.reads {
+            fs::write(dir.join("reads.json"), serde_json::to_vec(r)?)?;
+        }
         if let Some(from) = pack_from {
             fs::rename(from, dir.join("artifacts.tar.gz"))?;
         } else if let Some(b64) = &step.pack {
@@ -1618,6 +1705,14 @@ impl Kept {
         serde_json::from_slice(&fs::read(self.entry(key)?.join("artifacts.json")).ok()?).ok()
     }
 
+    /// What the step's runner said each test read, taken out of the store: the registry keeps it.
+    pub fn take_reads(&self, key: &str) -> Option<crate::registry::StepReads> {
+        let path = self.entry(key)?.join("reads.json");
+        let reads = serde_json::from_slice(&fs::read(&path).ok()?).ok();
+        let _ = fs::remove_file(path);
+        reads
+    }
+
     /// The step's pack, when it has one.
     pub fn pack(&self, key: &str) -> Option<PathBuf> {
         Some(self.entry(key)?.join("artifacts.tar.gz")).filter(|p| p.is_file())
@@ -1627,9 +1722,10 @@ impl Kept {
     pub fn take(&self, key: &str) -> Option<KeptStep> {
         use base64::Engine as _;
         let dir = self.entry(key)?;
-        let step = KeptStep { log: self.log(key), artifacts: self.artifacts(key), pack: fs::read(dir.join("artifacts.tar.gz")).ok().map(|b| base64::engine::general_purpose::STANDARD.encode(b)) };
+        let reads = fs::read(dir.join("reads.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        let step = KeptStep { log: self.log(key), artifacts: self.artifacts(key), pack: fs::read(dir.join("artifacts.tar.gz")).ok().map(|b| base64::engine::general_purpose::STANDARD.encode(b)), reads };
         let _ = fs::remove_dir_all(&dir);
-        (step.log.is_some() || step.artifacts.is_some()).then_some(step)
+        (step.log.is_some() || step.artifacts.is_some() || step.reads.is_some()).then_some(step)
     }
 
     /// A step a task's proof ran as several jobs, shown as one: its log is its shares' one after the
@@ -2695,7 +2791,7 @@ enum Given {
 /// (its part names its secrets), one part of a task's proof, or every step.
 fn steps_of(cfg: &CheckConfig, steps_override: Option<&str>, part: Option<&Part>) -> Vec<ConfiguredStep> {
     let mut steps: Vec<ConfiguredStep> = match (steps_override, part) {
-        (Some(cmd), p) => vec![ConfiguredStep { name: "full".into(), run: cmd.to_string(), needs_files: false, split: None, parts: None, own_job: false, secrets: p.map(|p| p.secrets.clone()).unwrap_or_default(), artifacts: p.map(|p| p.artifacts.clone()).unwrap_or_default() }],
+        (Some(cmd), p) => vec![ConfiguredStep { name: "full".into(), run: cmd.to_string(), needs_files: false, split: None, parts: None, own_job: false, secrets: p.map(|p| p.secrets.clone()).unwrap_or_default(), artifacts: p.map(|p| p.artifacts.clone()).unwrap_or_default(), registry: RegistryMode::Off }],
         (None, Some(Part { step: Some(only), .. })) => cfg.steps.iter().filter(|s| &s.name == only).cloned().collect(),
         (None, Some(p)) => cfg.steps.iter().filter(|s| !p.skip.contains(&s.name)).cloned().collect(),
         (None, None) => cfg.steps.clone(),
@@ -2794,12 +2890,15 @@ impl Workspace {
     /// A slot's folder, as the last job left it, is this job's to reuse only if that job was this
     /// task's (its own state) or a green shard of the whole suite (the line's); else it is laid out
     /// anew, its `keep` folders copied from the line's. Who left it is written beside the folder,
-    /// where no step writes: a step can rewrite `.avp-laid` and what it describes, not this.
+    /// where no step writes, with what AVP laid there: a step can rewrite the files, not these.
     fn claim_slot(&self, dir: &Path, left_by: &Path, name: &str, keep: &[String]) -> Result<()> {
         let last = fs::read_to_string(left_by).unwrap_or_default();
         if !(last == LINE || (!of_the_line(name) && last == name)) {
             if dir.exists() {
                 remove_all(dir)?;
+            }
+            for what in ["laid", "linked"] {
+                let _ = fs::remove_file(beside(dir, what));
             }
             for k in keep.iter().filter(|k| safe_path(k)) {
                 if let Err(e) = clone_dir(&self.cache.join("keep").join(k), &dir.join(k)) {
@@ -2845,7 +2944,9 @@ impl Workspace {
         }
         if max.is_some_and(|m| size_of(&s.slot) > m) {
             let _ = remove_all(&s.slot);
-            let _ = fs::remove_file(&s.left_by);
+            for f in [s.left_by.clone(), beside(&s.slot, "laid"), beside(&s.slot, "linked")] {
+                let _ = fs::remove_file(f);
+            }
         }
     }
 
@@ -2857,7 +2958,7 @@ impl Workspace {
 
     /// Keeps a step's log, and what its `artifacts` name, green or red: a failure to keep them is the
     /// server's to log, never a red step.
-    fn keep(&self, step: &Step, log: Log, dir: &Path, artifacts: &[String], budget: &mut u64, jail: Option<&Jail>) {
+    fn keep(&self, step: &Step, log: Log, dir: &Path, artifacts: &[String], budget: &mut u64, jail: Option<&Jail>, reads: Option<crate::registry::StepReads>) {
         let key = kept_key(step);
         let out = self.kept.dir.join(format!("{key}.tar.gz"));
         // The worker packs on the machine, where a link leads anywhere: what the step left running
@@ -2872,7 +2973,7 @@ impl Workspace {
             None => None,
         };
         let from = artifacts.as_ref().filter(|a| a.packed > 0).map(|_| out.as_path());
-        if let Err(e) = self.kept.put(&key, &KeptStep { log: Some(log), artifacts, pack: None }, from) {
+        if let Err(e) = self.kept.put(&key, &KeptStep { log: Some(log), artifacts, pack: None, reads }, from) {
             eprintln!("{}: log not kept: {e:#}", step.name);
         }
     }
@@ -2958,7 +3059,7 @@ impl Workspace {
         // The setup's links stay from one candidate to the next only while they point into the
         // same setup, at the same place (in a sandbox, the job's own copy of it): a dependency it
         // gained since must be there.
-        let linked = dir.join(".avp-linked");
+        let linked = beside(&dir, "linked");
         let setup_fp = setup_dir.as_ref().and_then(|s| fs::read_to_string(s.join(".avp-setup")).ok().map(|fp| format!("{}\n{fp}", s.display()))).unwrap_or_default();
         let same_setup = fs::read_to_string(&linked).ok().as_deref() == Some(setup_fp.as_str());
         let mut keep = cfg.keep.clone();
@@ -2990,19 +3091,22 @@ impl Workspace {
         }
         fs::write(&linked, &setup_fp)?;
         // pnpm 11 reinstalls `node_modules` before `pnpm <command>` when the directory looks foreign
-        // (it is a link into the setup cache). Only an `.npmrc` beside the command turns that off.
-        let npmrc = dir.join(".npmrc");
-        let mut text = tree.get(".npmrc").and_then(|e| objects.get(&e.blob).ok()).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-        if !text.contains("verify-deps-before-run") {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
+        // (it is a link into the setup cache). Only pnpm over such a link needs that turned off, and
+        // only there does the proof's copy of `.npmrc` and `pnpm-workspace.yaml` say so: another
+        // project's folder holds its own files and nothing else.
+        let pnpm = setup_dir.is_some() && cfg.setup_links.iter().any(|l| l == "node_modules") && tree.contains_key("pnpm-lock.yaml");
+        if pnpm {
+            let npmrc = dir.join(".npmrc");
+            let mut text = tree.get(".npmrc").and_then(|e| objects.get(&e.blob).ok()).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+            if !text.contains("verify-deps-before-run") {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("verify-deps-before-run=false\n");
+                let _ = fs::remove_file(&npmrc);
+                fs::write(&npmrc, text)?;
             }
-            text.push_str("verify-deps-before-run=false\n");
-            let _ = fs::remove_file(&npmrc);
-            fs::write(&npmrc, text)?;
-        }
-        // pnpm 11 reads its settings from pnpm-workspace.yaml, and only there.
-        if tree.contains_key("pnpm-lock.yaml") {
+            // pnpm 11 reads its settings from pnpm-workspace.yaml, and only there.
             let ws = dir.join("pnpm-workspace.yaml");
             let mut text = tree.get("pnpm-workspace.yaml").and_then(|e| objects.get(&e.blob).ok()).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
             if !text.contains("verifyDepsBeforeRun") {
@@ -3028,7 +3132,8 @@ impl Workspace {
         // Dockerfiles, workflows and charts a typecheck has no use for.
         let mut all: Vec<&str> = files.iter().map(String::as_str).filter(|f| tree.contains_key(*f)).collect();
         // The tests a red full suite named lately, in the task's packages: as if touched.
-        for t in part.iter().flat_map(|p| &p.also_files).map(String::as_str).filter(|t| tree.contains_key(*t)) {
+        // Ambiguous (two packages print the same relative path): both run, running more is safe.
+        for t in part.iter().flat_map(|p| &p.also_files).flat_map(|t| in_tree(tree, t)) {
             if !code.contains(&t) {
                 code.push(t);
             }
@@ -3037,7 +3142,8 @@ impl Workspace {
             }
         }
         // A test file the task writes runs, however long it never failed: the change may be what breaks it.
-        let skipped: Vec<&str> = part.iter().flat_map(|p| &p.skip_files).map(String::as_str).filter(|f| tree.contains_key(*f) && !code.contains(f) && !all.contains(f)).collect();
+        // Ambiguous: left in, skipping a file nobody can name for sure could skip the wrong one.
+        let skipped: Vec<&str> = part.iter().flat_map(|p| &p.skip_files).filter_map(|f| match in_tree(tree, f)[..] { [one] => Some(one), _ => None }).filter(|f| !code.contains(f) && !all.contains(f)).collect();
         let mut out = Vec::new();
         let steps = steps_of(&cfg, steps_override, part);
         let named: BTreeSet<String> = steps.iter().flat_map(|s| s.secrets.iter().cloned()).collect();
@@ -3053,19 +3159,29 @@ impl Workspace {
             if s.needs_files && wanted.is_empty() {
                 continue;
             }
-            let cmd = s.run.replace("{files}", &code.join(" ")).replace("{all_files}", &all.join(" ")).replace("{skip_files}", &skipped.join(" ")).replace("{shard}", &shard);
-            todo.push((s.name, cmd, s.secrets, s.artifacts));
+            // The registry's stale tests (`registry = "on"`): none, and the step has nothing to run.
+            // In `impact` they come beside the step's own tests: it runs anyway.
+            let stale = part.and_then(|p| p.stale.get(&s.name));
+            let cmd = s.run.replace("{files}", &code.join(" ")).replace("{all_files}", &all.join(" ")).replace("{skip_files}", &skipped.join(" ")).replace("{stale_tests}", &stale.map(|t| t.join(" ")).unwrap_or_default()).replace("{stale_cargo}", &stale.map(|t| crate::registry_cargo::selection(t, &dir)).unwrap_or_default()).replace("{shard}", &shard);
+            todo.push((s.name, cmd, s.secrets, s.artifacts, s.registry != RegistryMode::Impact && stale.is_some_and(|t| t.is_empty())));
         }
         // The services, once there is a step to run: a shard of the whole suite says which it
         // needs, every other check gets them all. Stopped at the end of this function, whatever ends it.
         let services: Vec<&Service> = cfg.services.iter().filter(|s| part.and_then(|p| p.services.as_ref()).is_none_or(|names| names.contains(&s.name))).collect();
         let folder = self.work.join(format!("slot-{}.services", slot.0));
-        let up_services = !todo.is_empty() && !services.is_empty();
+        // Where each step's runner says what its tests read (the verdict registry), beside the
+        // candidate and not in it: a scanner of the whole tree must not find Node's adapter there.
+        let reads_root = self.work.join(format!("slot-{}.reads", slot.0));
+        let adapter = reads_root.join("node.cjs");
+        let _ = remove_all(&reads_root);
+        fs::create_dir_all(&reads_root)?;
+        fs::write(&adapter, crate::registry::NODE_ADAPTER)?;
+        let up_services = todo.iter().any(|t| !t.4) && !services.is_empty();
         // In a sandbox: the job's folder, the services' data, and the setup its links point into.
-        let jail = if todo.is_empty() || self.sandbox.is_none() {
+        let jail = if todo.iter().all(|t| t.4) || self.sandbox.is_none() {
             None
         } else {
-            let mut mounts = vec![dir.as_path()];
+            let mut mounts = vec![dir.as_path(), reads_root.as_path()];
             if up_services {
                 fs::create_dir_all(&folder)?;
                 mounts.push(&folder);
@@ -3089,7 +3205,11 @@ impl Workspace {
         };
         let mut budget = ARTIFACTS_MAX;
         let name_of_check = name;
-        for (name, cmd, secrets, artifacts) in todo {
+        for (i, (name, cmd, secrets, artifacts, fresh)) in todo.into_iter().enumerate() {
+            if fresh {
+                out.push(Step { name, command: cmd, exit: 0, seconds: 0.0, output: "registry: every test of this step has a green verdict on what it reads here: none ran\n".into() });
+                continue;
+            }
             if cancel.load(Ordering::Relaxed) {
                 out.push(Step { name, command: cmd, exit: CANCELLED, seconds: 0.0, output: "cancelled: the task's files changed, a newer tree is being proven".into() });
                 break;
@@ -3106,10 +3226,17 @@ impl Workspace {
             }
             let given: Vec<(OsString, OsString)> = secrets.iter().map(|n| (OsString::from(n), OsString::from(&values[n]))).collect();
             set_phase(name_of_check, Some(format!("running step {name}")));
+            let reads = reads_root.join(i.to_string());
+            fs::create_dir_all(&reads)?;
+            let mut env = env.clone();
+            env.extend([("AVP_READS", reads.as_path()), ("AVP_READS_ROOT", dir.as_path()), ("AVP_READS_NODE", adapter.as_path())].map(|(k, v)| (OsString::from(k), v.as_os_str().to_os_string())));
             let (mut step, log) = run_with(&dir, &cmd, cancel, &env, &given, None, jail.as_ref());
             step.name = name;
             if step.exit != CANCELLED {
-                self.keep(&step, log, &dir, &artifacts, &mut budget, jail.as_ref());
+                // A runner that wrote nothing into AVP_READS may be cargo's: its output and the
+                // dep-info beside each test binary say what each read.
+                let reads = crate::registry::collect(&reads, &dir).or_else(|| crate::registry_cargo::reads(log.lines.iter().map(|(_, l)| l.as_str()), &dir));
+                self.keep(&step, log, &dir, &artifacts, &mut budget, jail.as_ref(), reads);
             }
             let failed = step.exit != 0;
             out.push(step);
@@ -3281,8 +3408,30 @@ fn link_node_modules(setup: &Path, candidate: &Path, pkg: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The paths of the tree a test runner's path stands for. Runners print a file relative to where
+/// they run: vitest in apps/daemon says `test/x.test.ts`, which the ledger of test files keeps as is,
+/// so on a monorepo every file it named was missing from the tree and auto_skip left nothing out
+/// (Murmell, 21/11/2026). The path itself when the tree has it, else every file that ends with it.
+fn in_tree<'t>(tree: &'t Tree, path: &str) -> Vec<&'t str> {
+    if let Some((p, _)) = tree.get_key_value(path) {
+        return vec![p.as_str()];
+    }
+    let tail = format!("/{path}");
+    tree.keys().filter(|p| p.ends_with(&tail)).map(String::as_str).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_runner_path_finds_its_file_in_the_tree() {
+        let e = |b: &str| Entry { blob: b.into(), mode: 0o100644 };
+        let tree: Tree = [("apps/daemon/test/slow.test.ts", "a"), ("apps/web/src/index.test.ts", "b"), ("apps/cli/src/index.test.ts", "c")].into_iter().map(|(p, b)| (p.to_string(), e(b))).collect();
+        assert_eq!(in_tree(&tree, "apps/daemon/test/slow.test.ts"), ["apps/daemon/test/slow.test.ts"]);
+        assert_eq!(in_tree(&tree, "test/slow.test.ts"), ["apps/daemon/test/slow.test.ts"], "relative to its package");
+        assert_eq!(in_tree(&tree, "src/index.test.ts").len(), 2, "two packages print the same path");
+        assert!(in_tree(&tree, "est/slow.test.ts").is_empty(), "a whole path component, not a tail of one");
+    }
+
 
     #[test]
     fn a_proof_keeps_its_slowest_parts_timing() {
@@ -3371,7 +3520,7 @@ mod tests {
         assert_eq!(shards[1].env, env(&[("MATRIX_NODE", "22"), ("MATRIX_OS_NAME", "linux")]));
         assert_eq!((shards[1].services.clone(), shards[2].services.clone(), shards[2].env.clone()), (Some(vec!["db".to_string()]), Some(vec![]), vec![]));
         let full: AvpConfig = toml::from_str("[check]\nfull = \"make test\"\n").unwrap();
-        assert_eq!(full.check.shards(), [Shard { name: "full".into(), run: "make test".into(), env: vec![], services: None, secrets: vec![], artifacts: vec![], retry: None, inputs: vec![], reuse: Reuse::Off, reuse_hours: REUSE_HOURS, whole_when: vec![] }]);
+        assert_eq!(full.check.shards(), [Shard { name: "full".into(), run: "make test".into(), env: vec![], services: None, secrets: vec![], artifacts: vec![], retry: None, inputs: vec![], reuse: Reuse::Off, reuse_hours: REUSE_HOURS, whole_when: vec![], registry: RegistryMode::Off }]);
         // What a field alone cannot say.
         let invalid = |toml: &str| toml::from_str::<AvpConfig>(toml).map_err(|e| e.to_string()).and_then(|c| c.check.validate().map_err(|e| e.to_string())).unwrap_err();
         assert!(invalid("[[check.full_shards]]\nname = \"web\"\nrun = \"t\"\nmatrix = { node = [] }").contains("matrix.node has no value"));
@@ -3675,7 +3824,7 @@ secrets = ["BROWSER_TOKEN"]
             fs::write(caches.home.join("registry"), poison).unwrap();
             fs::create_dir_all(slot.join("target")).unwrap();
             fs::write(slot.join("target/lib"), poison).unwrap();
-            fs::write(slot.join(".avp-laid"), "{}").unwrap();
+            fs::write(beside(&slot, "laid"), "{}").unwrap();
             drop(Settle { ws: &ws, caches, name: name.into(), slot: slot.clone(), left_by: left_by.clone(), keep: vec!["target".into()], green });
             (seen, built)
         };

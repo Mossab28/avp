@@ -366,6 +366,10 @@ enum Cmd {
         /// From when: how long ago (`48h`, `7d`), a date or an RFC3339 time.
         #[arg(long, default_value = "7d")]
         since: String,
+        /// What this test reads, as the verdict registry keys its verdict (`registry` in avp.toml):
+        /// files, folders listed, programs it ran, and whether the head would run it, and why.
+        #[arg(long, value_name = "TEST")]
+        reads: Option<String>,
         #[arg(long)]
         repo: Option<String>,
     },
@@ -2224,7 +2228,12 @@ proven on this machine (the server proves it again when the land reaches it): {}
             offline::refresh(&client, &repo, false);
             print(json, &log, avp::blame::log_text);
         }
-        Cmd::Tests { since, repo } => {
+        Cmd::Tests { reads: Some(test), repo, .. } => {
+            let r = repo_of(&dir, repo)?;
+            let t: avp::registry::TestInputs = client.get(&format!("/repos/{r}/registry?test={}", test.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/._-".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>()))?;
+            print(json, &t, avp::registry::inputs_text);
+        }
+        Cmd::Tests { since, repo, .. } => {
             let r = repo_of(&dir, repo)?;
             let (from, to) = avp::stats::window(Some(&since), None, now_ms())?;
             let t: avp::testcost::TestReport = client.get(&format!("/repos/{r}/tests?since={}&until={}", avp::stats::rfc3339(from), avp::stats::rfc3339(to)))?;

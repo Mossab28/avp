@@ -10,7 +10,9 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// A proof folder is reused from one proof to the next. What a step left there, a tracked file a
 /// step wrote into, and a dependency the setup gained since must not make a proof differ from one
-/// on a fresh checkout: the store behind the tree is never touched either.
+/// on a fresh checkout: the store behind the tree is never touched either. And the folder holds
+/// nothing of AVP's: a project's test that listed the files of its checkout went red on AVP's
+/// `.avp-laid`, `.avp-linked` and `.npmrc`.
 #[test]
 fn a_reused_proof_folder_is_a_fresh_checkout() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -28,6 +30,9 @@ run = "test \"$(cat src/x.txt)\" = x && test ! -e out/x.txt && mkdir -p out && c
 [[check.steps]]
 name = "deps"
 run = "for p in $(cat deps.txt); do test -d node_modules/$p || exit 1; done"
+[[check.steps]]
+name = "fresh"
+run = "test \"$(LC_ALL=C ls -A | tr '\\n' ' ')\" = 'avp.toml cache deps.txt node_modules out src ' || { ls -A; exit 1; }"
 "#;
     let tree = |deps: &str| -> Tree {
         let mut t = Tree::new();

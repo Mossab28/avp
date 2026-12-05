@@ -5,6 +5,7 @@
 //! side: the core never names what is in this folder, so the folder moves as one.
 
 pub mod approvals;
+pub mod budget;
 pub mod auth;
 pub mod envs;
 pub mod full;
@@ -140,6 +141,8 @@ pub(crate) fn start(engine: &Engine) {
     });
     // GitHub's side of the deploys and of avp/full, when the server has AVP_GITHUB_BRIDGE=1.
     github::start(engine.clone());
+    // `[budget]`: what was made fast says so when it is no longer.
+    budget::start(engine.clone());
 }
 
 pub(crate) fn readable(db: &Db, repos: Vec<Repo>, asker: &Extensions) -> Result<Vec<Repo>> {

@@ -565,6 +565,8 @@ const T = FR ? {
   stackedOn: "empilée sur", stackedEv: (g, p) => `<q>${g}</q> s'empile sur <q>${p}</q>`,
   awaitingEv: (g) => `<q>${g}</q> attend une personne`, approvedEv: (p, g) => `${p} approuve <q>${g}</q>`, refusedEv: (p, g) => `${p} refuse <q>${g}</q>`,
   blockedEv: (b) => `le miroir est bloqué sur ${b}`,
+  budgetEv: (b, f, l) => `budget <b>${b}</b> dépassé : ${f} sur la dernière journée, pour ${l}`, workerEv: (v) => `un ouvrier en AVP ${v} lit mal avp.toml : il ne reçoit plus ces preuves`,
+  aBudget: (b) => `Budget ${b} dépassé sur la dernière journée`, aWorker: (v) => `Des ouvriers en AVP ${v} sont périmés : les mettre à jour`, grew: (part, was, now) => was ? `${part} : ${was} puis ${now}` : `${part} : ${now}`,
   revertedEv: (p, g, s) => `AVP retire <b>${p}</b> (<q>${g}</q>) : ${s} rouge deux fois`, revertFailedEv: (p, why) => `AVP ne peut pas retirer la cause du rouge sur <b>${p}</b> : ${why}`,
   takenBack: (p, s) => `retirée en ${p} : ${s} rouge deux fois`,
   min: "min", ago: (m) => m < 1 ? "à l'instant" : m < 60 ? `il y a ${m} min` : m < 2880 ? `il y a ${Math.floor(m / 60)} h` : `il y a ${Math.floor(m / 1440)} j`,
@@ -613,6 +615,8 @@ const T = FR ? {
   stackedOn: "stacked on", stackedEv: (g, p) => `<q>${g}</q> stacked on <q>${p}</q>`,
   awaitingEv: (g) => `<q>${g}</q> waits for a person`, approvedEv: (p, g) => `${p} approves <q>${g}</q>`, refusedEv: (p, g) => `${p} refuses <q>${g}</q>`,
   blockedEv: (b) => `the mirror is blocked on ${b}`,
+  budgetEv: (b, f, l) => `budget <b>${b}</b> over: ${f} over the last day, for ${l}`, workerEv: (v) => `a worker on AVP ${v} misreads avp.toml: these proofs no longer go to it`,
+  aBudget: (b) => `Budget ${b} over on the last day`, aWorker: (v) => `Workers on AVP ${v} are outdated: upgrade them`, grew: (part, was, now) => was ? `${part}: ${was} then ${now}` : `${part}: ${now}`,
   revertedEv: (p, g, s) => `AVP takes <b>${p}</b> back (<q>${g}</q>): ${s} red twice`, revertFailedEv: (p, why) => `AVP cannot take back the cause of the red on <b>${p}</b>: ${why}`,
   takenBack: (p, s) => `taken back at ${p}: ${s} red twice`,
   min: "min", ago: (m) => m < 1 ? "now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`,
@@ -747,6 +751,7 @@ async function history() {
     `kinds=line.,env.,mirror.&last=3000`,
     `kinds=task.awaiting_approval,task.approved,task.refused,task.landed,task.abandoned&last=1000`,
     `kinds=line.flaky&last=500`,
+    `kinds=budget.,worker.&last=200`,
   ].map((q) => api(`/repos/${r}/events?${q}`).catch(() => [])));
   absorb(batches.flat());
 }
@@ -822,6 +827,11 @@ function attention() {
     if (e.kind === "line.reverted" && now - e.at < 48 * 3600e3) add(2, T.aReverted(e.data.position), [short(e.data.goal, 70), agentName(e.data.agent), e.data.person, e.data.shard].filter(Boolean).join(" · "), T.look, `#${S.view}/${e.data.position}`);
     if (e.kind === "line.revert_failed" && !greenSince(e.data.position, e.id)) add(0, T.aRevertFailed(e.data.position), short(e.data.reason, 120), T.look, `#${S.view}/${e.data.position}`);
   }
+  // What was made fast and no longer is (`[budget]`, said once a day), and workers too old for the
+  // repo's settings: each said once, the newest.
+  const newest = (kind, key, within) => [...new Map(S.events.filter((e) => e.kind === kind && now - e.at < within).map((e) => [e.data[key], e])).values()];
+  for (const e of newest("budget.exceeded", "budget", 24 * 3600e3)) add(1, T.aBudget(e.data.budget), budgetWhat(e.data), T.look, "#stats");
+  for (const e of newest("worker.outdated", "version", 7 * 24 * 3600e3)) add(1, T.aWorker(e.data.version), short(e.data.said || "", 120), T.look, "#setup");
   for (const env of S.envs) {
     const lastEv = [...S.envEvents].reverse().find((x) => x.data.env === env.name && x.kind !== "env.promoted");
     if (lastEv?.kind === "env.failed") add(0, T.aFailed(env.name, lastEv.data.position), lastEv.data.exit != null ? `exit ${lastEv.data.exit}` : lastEv.data.reason || "", T.look, "#envs");
@@ -1035,6 +1045,10 @@ function proofBar(steps) {
   return `<div class="proofbar">${steps.map((s) => `<span class="${s.exit === 0 ? "ok" : "ko"}" style="--w:${Math.max(s.seconds, .5) / total}" title="${esc(s.name)} · ${s.seconds.toFixed(1)} s"></span>`).join("")}</div>`;
 }
 
+// A budget's figure: seconds for `*_s`, machine minutes per landing otherwise.
+const budgetFig = (name, v) => v == null ? "·" : String(name).endsWith("_s") ? dur(v * 1000) : `${fmtNum(v)} ${T.min}`;
+const budgetWhat = (d) => d.part ? T.grew(d.part, d.before != null ? budgetFig(d.budget, d.before) : null, budgetFig(d.budget, d.now)) : `${budgetFig(d.budget, d.figure)} / ${budgetFig(d.budget, d.limit)}`;
+
 // ---- The feed ----
 function phrase(e) {
   const g = esc(short(goalOf.get(e.task) || "", 70));
@@ -1054,6 +1068,8 @@ function phrase(e) {
     case "line.red": return T.fullEv(false, e.data.position);
     case "line.flaky": return T.flakyEv(e.data.position, esc(e.data.shard));
     case "mirror.blocked": return T.blockedEv(esc(e.data.branch));
+    case "budget.exceeded": return T.budgetEv(esc(e.data.budget), budgetFig(e.data.budget, e.data.figure), budgetFig(e.data.budget, e.data.limit));
+    case "worker.outdated": return T.workerEv(esc(e.data.version));
     case "line.reverted": return T.revertedEv(e.data.position, esc(short(e.data.goal, 60)), esc(e.data.shard));
     case "line.revert_failed": return T.revertFailedEv(e.data.position, esc(short(e.data.reason, 90)));
     case "task.abandoned": return T.abandoned(g);

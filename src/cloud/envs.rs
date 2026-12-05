@@ -48,7 +48,10 @@ impl Engine {
     /// serves the one it was last promoted to. Promoted again while a deploy runs, it would start
     /// another deploy that takes the place of the first (on Murmell, staging moved from 108 to
     /// nowhere for 30 minutes while green positions kept coming). A deploy that has not been served
-    /// in AVP_FOLLOW_STUCK_S (default 1800) is taken for lost, and the next one goes. A deploy AVP
+    /// in AVP_FOLLOW_STUCK_S (default 1800) is taken for lost, and the next one goes. A deploy that
+    /// failed holds nothing: the newest green goes at once, perhaps the fix (Murmell, 03/12/2026:
+    /// staging stood on a failed deploy 26, 24 and 46 min while green positions waited, until
+    /// someone deployed by hand); the position that failed is not promoted again. A deploy AVP
     /// runs itself waits for the one before it on its own: the newest green position goes at once.
     pub fn follow_full(&self, repo: &str) -> Result<()> {
         let stuck_ms = std::env::var("AVP_FOLLOW_STUCK_S").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(1800) * 1000;
@@ -56,15 +59,20 @@ impl Engine {
             if cfg.follow.as_deref() != Some("full") {
                 continue;
             }
-            let (newest, wanted, serves) = {
+            let (newest, wanted, serves, failed) = {
                 let db = self.db();
-                (db.newest_green(repo)?, db.promotion(repo, &name)?, db.env(repo, &name)?.map(|e| e.position))
+                let wanted = db.promotion(repo, &name)?;
+                let failed = match &wanted {
+                    Some(w) => db.events_of(repo, &["env.failed"], w.at)?.iter().any(|e| e.data["env"] == name.as_str() && e.data["position"] == w.position),
+                    None => false,
+                };
+                (db.newest_green(repo)?, wanted, db.env(repo, &name)?.map(|e| e.position), failed)
             };
             let Some(newest) = newest else { continue };
             let settled = match &wanted {
                 _ if matches!(cfg.deploy, Some(Deploy::Run(_))) => true,
                 None => true,
-                Some(w) => serves.is_some_and(|s| s >= w.position) || now_ms() - w.at > stuck_ms,
+                Some(w) => failed || serves.is_some_and(|s| s >= w.position) || now_ms() - w.at > stuck_ms,
             };
             if settled && wanted.as_ref().is_none_or(|w| w.position < newest) && serves.is_none_or(|s| s < newest) {
                 // In the background: the full suite that called holds the line's lock.
@@ -123,11 +131,15 @@ impl Engine {
     }
 
     /// The run of a promotion's GitHub deploy failed: the environment stays, `reason` names the job.
+    /// An environment that follows the full suite takes the newest green at once, if there is one.
     pub fn github_failed(&self, repo: &str, name: &str, p: &Promotion, reason: &str, url: &str) -> Result<()> {
-        let db = self.db();
-        let task = db.line_at(repo, p.position)?.task;
-        let rollback = Self::rollback_from(&db, repo, name, p.position)?;
-        self.emit_told(&db, repo, "env.failed", task.as_deref(), rolled_back(serde_json::json!({ "env": name, "position": p.position, "by": p.by, "reason": reason, "run": url }), rollback))
+        {
+            let db = self.db();
+            let task = db.line_at(repo, p.position)?.task;
+            let rollback = Self::rollback_from(&db, repo, name, p.position)?;
+            self.emit_told(&db, repo, "env.failed", task.as_deref(), rolled_back(serde_json::json!({ "env": name, "position": p.position, "by": p.by, "reason": reason, "run": url }), rollback))?;
+        }
+        self.follow_full(repo)
     }
 
     /// Every environment: what it serves (-1 when nothing yet), its last promotion, its deploy.
@@ -243,6 +255,8 @@ impl Engine {
         let run = match deploy {
             Deploy::GitHub(d) => {
                 env.deploy = Some(d);
+                // The bridge dispatches it now, not at its next round.
+                super::github::wake();
                 return Ok(env);
             }
             // Recorded with the promotion: a server that restarts before its turn still runs it.

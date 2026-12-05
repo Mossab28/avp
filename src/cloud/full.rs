@@ -186,14 +186,22 @@ impl Engine {
                 // A shard that says what it reads does not run again on inputs it is green on, and
                 // one that takes `{changed}` runs on the inputs that changed since its last green.
                 let plans: Vec<Plan> = shards.iter().map(|s| engine.plan(&repo, position, &cfg, s, &tree, !give_way)).collect();
+                // The verdict registry: a shard in `on` runs its stale tests only, none at all when
+                // every test is green on what it reads; a suite a person or a schedule started runs
+                // them all and audits.
+                let registry: Vec<crate::registry::Plan> = shards.iter().map(|s| crate::registry::plan(&engine, &repo, &cfg, &s.name, &s.run, s.registry, !give_way, &tree)).collect();
                 let (runs, flakes): (Vec<Vec<Step>>, Vec<Option<Vec<String>>>) = std::thread::scope(|sc| {
                     let runs: Vec<_> = shards
                         .iter()
                         .zip(&plans)
+                        .zip(&registry)
                         .enumerate()
-                        .map(|(i, (shard, plan))| {
-                            let (engine, repo, tree, tree_hash) = (&engine, &repo, &tree, &tree_hash);
+                        .map(|(i, ((shard, plan), stale))| {
+                            let (engine, repo, tree, tree_hash, cfg) = (&engine, &repo, &tree, &tree_hash, &cfg);
                             let (name, mut part) = (&shard.name, Part::of_shard(shard));
+                            if let Some(tests) = stale.stale_tests() {
+                                part.stale.insert("full".into(), tests);
+                            }
                             let run = match &plan.since {
                                 Some((base, changed)) => {
                                     part.env.push(("AVP_CHANGED_SINCE".into(), base.position.to_string()));
@@ -207,6 +215,10 @@ impl Engine {
                                     let output = format!("{REUSED}its inputs are those of position {}, where it ran green {} ago in {:.0} s ({}): not run again\n", stood.position, ago(now_ms() - stood.ran_at), stood.seconds, stood.proof);
                                     return (vec![Step { name: name.clone(), command: run.to_string(), exit: 0, seconds: 0.0, output }], None);
                                 }
+                                crate::registry::skipped(engine, repo, stale);
+                                if stale.nothing_to_run() {
+                                    return (vec![Step { name: name.clone(), command: run.to_string(), exit: 0, seconds: 0.0, output: stale.note().unwrap_or_default() }], None);
+                                }
                                 let attempt = |run: &str| match engine.prove(repo, tree, tree_hash, &format!("line-{i}"), &[], Some(run), Some(&part), false) {
                                     Ok(mut st) => {
                                         for s in st.iter_mut() {
@@ -217,8 +229,12 @@ impl Engine {
                                     Err(e) => vec![Step { name: name.clone(), command: run.to_string(), exit: 1, seconds: 0.0, output: format!("{e:#}") }],
                                 };
                                 let mut first = attempt(run);
-                                if let (Some(note), Some(s)) = (&plan.note, first.first_mut()) {
-                                    s.output.insert_str(0, note);
+                                // Before its output gains a note: the reads are kept under what it said.
+                                for st in &first {
+                                    crate::registry::observe_step(engine, repo, cfg, &shard.run, stale, tree, tree_hash, st, crate::registry::At { position: Some(position), ..Default::default() });
+                                }
+                                if let (Some(note), Some(s)) = (plan.note.iter().chain(&stale.note()).cloned().reduce(|a, b| a + &b), first.first_mut()) {
+                                    s.output.insert_str(0, &note);
                                 }
                                 if first.iter().all(|s| s.exit == 0) {
                                     return (first, None);
@@ -264,6 +280,7 @@ impl Engine {
                 let reusable = names(&|p| !p.reused && p.stands.is_some());
                 let changed_only = names(&|p| p.since.is_some());
                 let saved_s: f64 = plans.iter().filter(|p| p.reused).filter_map(|p| p.stands.as_ref()).map(|r| r.seconds).sum();
+                let fresh: Vec<&String> = shards.iter().zip(&registry).filter(|(_, p)| p.nothing_to_run()).map(|(s, _)| &s.name).collect();
                 let steps: Vec<Step> = runs.into_iter().flatten().collect();
                 let flaky: Vec<(&String, Vec<String>)> = shards.iter().map(|s| &s.name).zip(flakes).filter_map(|(name, tests)| tests.map(|t| (name, t))).collect();
                 let red = steps.iter().any(|s| s.exit != 0);
@@ -287,7 +304,7 @@ impl Engine {
                     if let Some(s) = &scheduled {
                         data["scheduled"] = s.at.clone().into();
                     }
-                    for (key, shards) in [("reused", &reused), ("reusable", &reusable), ("changed_only", &changed_only)] {
+                    for (key, shards) in [("reused", &reused), ("reusable", &reusable), ("changed_only", &changed_only), ("registry_fresh", &fresh)] {
                         if !shards.is_empty() {
                             data[key] = serde_json::json!(shards);
                         }
@@ -298,6 +315,8 @@ impl Engine {
                     engine.emit_told(&db, &repo, if red { "line.red" } else { "line.green" }, task.as_deref(), data)?;
                 }
                 drop(db);
+                // Its verdict goes to GitHub (`avp/full`) now, not at the bridge's next round.
+                super::github::wake();
                 // Environments that follow the full suite take the newest green position, or flaky.
                 if !red {
                     engine.follow_full(&repo)?;

@@ -850,6 +850,22 @@ impl Engine {
             .filter(|p| crate::check::is_test_file(p) && tree.contains_key(p) && crate::check::same_package(p, files))
             .take(20)
             .collect();
+        // The verdict registry: the stale tests of each step that takes `{stale_tests}` (`on`), and
+        // what each step's runner reports goes into it once the step is back.
+        let plans = crate::registry::step_plans(self, &task.repo, &cfg, tree);
+        let stale: BTreeMap<String, Vec<String>> = plans.iter().filter_map(|(n, p)| p.stale_tests().map(|t| (n.clone(), t))).collect();
+        for p in plans.values() {
+            crate::registry::skipped(self, &task.repo, p);
+        }
+        let observed = |steps: &[Step]| {
+            for st in steps {
+                if let (Some(plan), Some(s)) = (plans.get(&st.name), cfg.steps.iter().find(|s| s.name == st.name)) {
+                    crate::registry::observe_step(self, &task.repo, &cfg, &s.run, plan, tree, tree_hash, st, crate::registry::At { task: Some(&task.id), ..Default::default() });
+                }
+            }
+        };
+        // Shared by the parts' threads.
+        let observed = &observed;
         let most = std::env::var("AVP_SPLIT_MAX").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(8);
         // A step with `parts` is cut whatever the task touched; one with `split`, by its related tests.
         let related = cfg.steps.iter().any(|s| s.split.is_some()).then(|| crate::check::related_tests(&self.objects, tree, files));
@@ -858,7 +874,8 @@ impl Engine {
             .iter()
             .filter_map(|s| match (s.parts, s.split, related) {
                 (Some(n), _, _) => Some((s.name.clone(), n)),
-                (None, Some(per), Some(related)) => Some((s.name.clone(), related.div_ceil(per.max(1)).clamp(1, most))),
+                // In `impact`, the tests the change reaches by what they read come beside the related ones.
+                (None, Some(per), Some(related)) => Some((s.name.clone(), related.max(stale.get(&s.name).map_or(0, Vec::len)).div_ceil(per.max(1)).clamp(1, most))),
                 _ => None,
             })
             .filter(|(_, n)| *n > 1)
@@ -866,8 +883,10 @@ impl Engine {
         // Steps that run as their own job: one part each, skipped by the part of the others.
         let alone: Vec<String> = cfg.steps.iter().filter(|s| s.own_job && !splits.iter().any(|(n, _)| *n == s.name)).map(|s| s.name.clone()).collect();
         if splits.is_empty() && alone.is_empty() {
-            let part = (line_secrets.is_some() || !skip_files.is_empty() || !also_files.is_empty()).then(|| Part { line_secrets, skip_files, also_files, ..Default::default() });
-            return self.prove(&task.repo, tree, tree_hash, &task.id, files, None, part.as_ref(), speculative);
+            let part = (line_secrets.is_some() || !skip_files.is_empty() || !also_files.is_empty() || !stale.is_empty()).then(|| Part { line_secrets, skip_files, also_files, stale, ..Default::default() });
+            let steps = self.prove(&task.repo, tree, tree_hash, &task.id, files, None, part.as_ref(), speculative)?;
+            observed(&steps);
+            return Ok(steps);
         }
         let mut parts = vec![Part { skip: splits.iter().map(|(n, _)| n.clone()).chain(alone.iter().cloned()).collect(), line_secrets: line_secrets.clone(), ..Default::default() }];
         for name in &alone {
@@ -882,6 +901,7 @@ impl Engine {
         for p in &mut parts {
             p.skip_files = skip_files.clone();
             p.also_files = also_files.clone();
+            p.stale = stale.clone();
         }
         let red = |steps: &[Step]| steps.iter().any(|s| s.exit != 0 && s.exit != crate::check::CANCELLED);
         let results: Vec<Vec<Step>> = std::thread::scope(|scope| {
@@ -890,6 +910,7 @@ impl Engine {
                 .map(|p| {
                     scope.spawn(move || {
                         let steps = self.prove(&task.repo, tree, tree_hash, &task.id, files, None, Some(p), speculative)?;
+                        observed(&steps);
                         if red(&steps) {
                             crate::check::cancel_tree(&task.id, tree_hash);
                             crate::seam::cancel_tree(&task.id, tree_hash);
@@ -1945,7 +1966,7 @@ impl Engine {
     /// webhook that does not answer never holds the line.
     fn notify(&self, repo: &str, kind: &str, task: Option<&str>, data: serde_json::Value) {
         let news = match kind {
-            "line.red" | "line.reverted" | "line.reuse_missed" | "env.moved" | "env.failed" | "env.stalled" => true,
+            "line.red" | "line.reverted" | "line.reuse_missed" | "env.moved" | "env.failed" | "env.stalled" | "budget.exceeded" | "worker.outdated" => true,
             // A person's revert lands as a task like another (`avp revert`): its goal says what it
             // takes back. AVP's own is told by its `line.reverted`, which says more.
             "task.landed" => data["goal"].as_str().is_some_and(|g| g.starts_with("Revert position ")),
@@ -2037,6 +2058,17 @@ fn notice(repo: &str, kind: &str, task: Option<&str>, goal: Option<&str>, d: &se
             Some(from) => format!("{repo}: {env} is rolled back to position {position}{of}, from position {from}."),
             None => format!("{repo}: {env} serves position {position}{of}, its deploy is done."),
         },
+        "budget.exceeded" => {
+            let minutes = !d["budget"].as_str().unwrap_or("").ends_with("_s");
+            let say = |v: &serde_json::Value| if minutes { format!("{:.1} min", v.as_f64().unwrap_or(0.0)) } else { crate::stats::duration(v.as_f64()) };
+            let part = match (d["part"].as_str(), d["before"].is_null()) {
+                (Some(p), false) => format!(": {p} grew from {} to {}", say(&d["before"]), say(&d["now"])),
+                (Some(p), true) => format!(": {p} is new, {}", say(&d["now"])),
+                (None, _) => String::new(),
+            };
+            format!("{repo}: budget {} ({}) is over, {} over the last day{part}. `avp stats` has each budget.", d["budget"].as_str().unwrap_or("?"), say(&d["limit"]), say(&d["figure"]))
+        }
+        "worker.outdated" => format!("{repo}: a proof worker on AVP {} read avp.toml as unknown ({}). Its proofs go to newer workers, or the server, now: upgrade it to AVP {}.", d["version"].as_str().unwrap_or("?"), d["said"].as_str().unwrap_or(""), d["server"].as_str().unwrap_or("?")),
         "env.stalled" => format!("{repo}: the deploy of position {position} to {env} has printed nothing for {}, its last line: {}. `avp envs` follows it.", crate::stats::duration(d["silent_s"].as_f64()), d["step"].as_str().unwrap_or("-")),
         "env.failed" => {
             let what = if d["rollback"] == true { format!("the rollback of {env} to position {position}") } else { format!("the deploy of position {position} to {env}") };

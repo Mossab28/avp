@@ -721,6 +721,50 @@ fn staging_takes_the_newest_green_once_its_deploy_is_served() {
     assert_eq!(wanted(), Some(2), "served 1: staging takes the newest green");
 }
 
+/// A deploy that failed holds nothing: the newest green goes at once, and the position that failed
+/// is not promoted again (Murmell, 03/12/2026: staging stood on a failed deploy 26, 24 and 46 min
+/// while green positions waited, until someone deployed by hand).
+#[test]
+#[cfg(feature = "cloud")]
+fn a_failed_deploy_lets_the_newest_green_go_at_once() {
+    let (e, _d) = engine();
+    let r = e.create_repo("follow-failed", LeasePolicy::Advisory).unwrap().id;
+    let toml = "[check]\nfull = \"test -f ok.txt\"\n[envs.staging]\nfollow = \"full\"\ndeploy = { github_workflow = \"deploy-staging.yml\" }\n";
+    let mut entries = vec![];
+    for (p, c) in [("avp.toml", toml), ("ok.txt", "ok\n")] {
+        entries.push(ImportEntry { path: p.into(), blob: e.objects.put(c.as_bytes()).unwrap(), mode: 0o100644 });
+    }
+    e.import(&r, &entries, "imported").unwrap();
+    let green = |position: i64| until(&format!("a green full suite at {position}"), || e.db.lock().unwrap().line_at(&r, position).unwrap().full == Some(Verdict::Green));
+    let wanted = || e.db.lock().unwrap().promotion(&r, "staging").unwrap();
+    let fail = || {
+        let p = wanted().unwrap();
+        e.github_failed(&r, "staging", &p, "deploy-staging.yml: job \"deploy\" failed", "https://github.com/o/r/actions/runs/1").unwrap();
+    };
+    let t = open(&e, &r, "one.txt", &[]);
+    put(&e, &t.id, "one.txt", "x\n");
+    assert!(matches!(e.land(&t.id).unwrap(), LandOutcome::Landed(_)));
+    green(1);
+    until("staging follows the green full suite", || wanted().map(|p| p.position) == Some(1));
+    fail();
+    e.follow_full(&r).unwrap();
+    assert_eq!(wanted().map(|p| p.position), Some(1), "nothing newer: the position that failed is not promoted again");
+    let t = open(&e, &r, "two.txt", &[]);
+    put(&e, &t.id, "two.txt", "x\n");
+    assert!(matches!(e.land(&t.id).unwrap(), LandOutcome::Landed(_)));
+    green(2);
+    until("failed, 1 held nothing: the next green goes", || wanted().map(|p| p.position) == Some(2));
+    // Green while its deploy runs, 3 waits; the deploy of 2 fails: 3 goes then, not 30 min later.
+    let t = open(&e, &r, "three.txt", &[]);
+    put(&e, &t.id, "three.txt", "x\n");
+    assert!(matches!(e.land(&t.id).unwrap(), LandOutcome::Landed(_)));
+    green(3);
+    e.follow_full(&r).unwrap();
+    assert_eq!(wanted().map(|p| p.position), Some(2), "2 still deploys");
+    fail();
+    assert_eq!(wanted().map(|p| p.position), Some(3), "the newest green, at the failure");
+}
+
 /// A position reads as what it changed against the one before, over HTTP as AVP Live asks for it:
 /// a file modified, one added, one deleted, and nothing of the positions after it.
 #[test]

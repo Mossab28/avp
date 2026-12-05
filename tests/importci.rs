@@ -1,5 +1,6 @@
-//! `avp import-ci` on three CIs (tests/import-ci): a Node monorepo on GitHub Actions with services,
-//! a matrix, a secret, deploys and a schedule; a Python repo on a cron AVP cannot say; a GitLab file.
+//! `avp import-ci` on four CIs (tests/import-ci): a Node monorepo on GitHub Actions with services,
+//! a matrix, a secret, deploys and a schedule; a Python repo on a cron AVP cannot say; a GitLab file;
+//! a GitLab file whose checks all run in `docker run`.
 
 use avp::check::{AvpConfig, Deploy, Ready, ServiceKind};
 use avp::importci::Imported;
@@ -169,6 +170,31 @@ fn a_gitlab_file_brings_its_templates_services_matrix_and_deploys() {
     assert_eq!((audit.secrets.as_slice(), i.secrets.as_slice()), (&["PRIVATE_REGISTRY".to_string()][..], &["PRIVATE_REGISTRY".to_string()][..]));
     assert!(!i.not_translated.iter().any(|n| n.what.contains("$PRIVATE_REGISTRY")), "{:?}", i.not_translated);
     assert!(i.not_translated.iter().any(|n| n.what.contains("$SLACK_WEBHOOK") && n.todo.contains("AVP_DEPLOY_ENV")));
+}
+
+/// Self-hosted runners with docker and nothing else (a real GitLab CI, 05/12): every check runs in
+/// `docker run`, a job keeps its logs in `test-out`, a database runs on the job's own network. The
+/// proof takes the checks the containers run, never the `mkdir`, and says what GitLab does that
+/// avp.toml cannot.
+#[test]
+fn a_gitlab_file_that_runs_its_checks_in_docker() {
+    let (i, cfg) = import(&fixture("gitlab-docker"));
+    let s = steps(&cfg);
+    let names: Vec<&str> = s.iter().map(|s| s.0).collect();
+    assert_eq!(names, ["typecheck", "lint", "cargo test --workspace --locked", "pnpm test", "python3 -m unittest discover -s tools/tests -v"], "{s:?}");
+    assert!(s.iter().all(|s| !s.1.contains("mkdir") && !s.1.contains("| tee")), "{s:?}");
+    assert!(s[1].1.starts_with("export NODE_IMAGE=node:22-bookworm FE_CMD='pnpm lint' && docker run"), "a lint gets what its command reads: {}", s[1].1);
+    assert!(s[2].1.contains("docker run --rm -v \"$PWD:/src\"") && !s[2].1.contains("--network"), "the job's own network is not the proof's: {}", s[2].1);
+    let t = |n: &str| cfg.check.full_shards.iter().find(|s| s.name == n).unwrap();
+    assert_eq!(t("rust-test").inputs, ["backend/**/*", ".gitlab-ci.yml"]);
+    assert_eq!(t("fe-lint").inputs, ["frontend/**/*.ts", "frontend/**/*.json"], "braces read, a pattern no file matches left out");
+    assert!(t("py-tests").inputs.is_empty() && !cfg.check.full_shards.iter().any(|s| s.name == "report"));
+    assert!(i.toml.contains("#   rust:1.83-bookworm (image)") && i.toml.contains("docker on those machines"), "{}", i.toml);
+    for what in ["jobs `rust-check` and `rust-test` run on runners tagged `build`", "job `py-tests` waits for other jobs", "job `rust-test` keeps artifacts", "job `rust-test` runs one at a time (`resource_group: db`)", "stop after 45m", "job `fe-test` runs again", "keep a cache", "job `report` runs after every other"] {
+        assert!(noted(&i, ".gitlab-ci.yml", what), "{what}: {:#?}", i.not_translated);
+    }
+    assert!(noted(&i, ".gitlab-ci.yml, job rust-test", "starts containers of its own"));
+    assert!(noted(&i, ".gitlab-ci.yml, job fe-lint", "names `docs/**/*.md`"));
 }
 
 fn copy(from: &Path, to: &Path) {

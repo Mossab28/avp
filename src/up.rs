@@ -145,7 +145,9 @@ pub fn guess_checks(top: &Path) -> Option<(String, Vec<String>)> {
         // what changed instead of the whole crate.
         keep.push("target".into());
         steps.push(("cargo check".into(), "cargo check --all-targets --quiet".into(), false));
-        steps.push(("cargo test".into(), "cargo test --quiet".into(), false));
+        // Not `--quiet`: cargo's "Running" lines say which test binary ran, and the verdict
+        // registry keys each by the dep-info beside it (`{stale_cargo}`, docs/GUIDE.md).
+        steps.push(("cargo test".into(), "cargo test".into(), false));
     } else if has("pyproject.toml") || has("setup.py") || has("requirements.txt") {
         let text = |p: &str| std::fs::read_to_string(top.join(p)).unwrap_or_default();
         let declared = ["pyproject.toml", "setup.cfg", "requirements.txt", "requirements-dev.txt", "requirements-test.txt", "tox.ini"].iter().map(|p| text(p)).collect::<String>();
