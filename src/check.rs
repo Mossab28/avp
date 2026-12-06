@@ -1241,7 +1241,7 @@ fn fingerprint(subset: &Tree, setup: &str) -> String {
 
 /// What a build needs of the environment AVP runs in, beside `LC_*`. The npm and corepack ones are
 /// those the server and worker images set (deploy/).
-const STEP_ENV: [&str; 13] = ["PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER", "SHELL", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "XDG_CACHE_HOME", "COREPACK_HOME", "npm_config_store_dir"];
+const STEP_ENV: [&str; 15] = ["PATH", "HOME", "LANG", "TERM", "TMPDIR", "USER", "SHELL", "CARGO_HOME", "RUSTUP_HOME", "CARGO_TARGET_DIR", "XDG_CACHE_HOME", "COREPACK_HOME", "npm_config_store_dir", "pnpm_config_store_dir", "pnpm_config_package_import_method"];
 
 /// AVP's own secret (TRAME_TOKEN is its former name): no command AVP runs gets it, a deploy neither.
 fn avp_secret(name: &str) -> bool {
@@ -3609,17 +3609,17 @@ mod tests {
 
     #[test]
     fn a_step_sees_what_a_build_needs_and_what_is_listed_never_a_secret() {
-        let server = ["PATH=/bin", "HOME=/h", "LC_CTYPE=C", "npm_config_store_dir=/s", "AVP_TOKEN=s3cret", "AVP_CHECK_SLOTS=1", "AVP_WORKERS=1", "AWS_SECRET_ACCESS_KEY=s3cret", "GH_TOKEN=s3cret", "GITHUB_TOKEN=s3cret", "ANTHROPIC_API_KEY=s3cret", "OPENAI_API_KEY=s3cret", "CLAUDE_CODE_OAUTH_TOKEN=s3cret", "TRAME_TOKEN=s3cret", "DATABASE_URL=s3cret", "NODE_OPTIONS=--x"];
+        let server = ["PATH=/bin", "HOME=/h", "LC_CTYPE=C", "npm_config_store_dir=/s", "pnpm_config_store_dir=/p", "pnpm_config_package_import_method=hardlink", "AVP_TOKEN=s3cret", "AVP_CHECK_SLOTS=1", "AVP_WORKERS=1", "AWS_SECRET_ACCESS_KEY=s3cret", "GH_TOKEN=s3cret", "GITHUB_TOKEN=s3cret", "ANTHROPIC_API_KEY=s3cret", "OPENAI_API_KEY=s3cret", "CLAUDE_CODE_OAUTH_TOKEN=s3cret", "TRAME_TOKEN=s3cret", "DATABASE_URL=s3cret", "NODE_OPTIONS=--x"];
         let vars = || server.iter().map(|kv| kv.split_once('=').unwrap()).map(|(k, v)| (OsString::from(k), OsString::from(v)));
         let names = |listed: &str| step_env(vars(), listed, "").into_iter().map(|(k, _)| k.into_string().unwrap()).collect::<Vec<_>>();
-        assert_eq!(names(""), ["PATH", "HOME", "LC_CTYPE", "npm_config_store_dir"]);
+        assert_eq!(names(""), ["PATH", "HOME", "LC_CTYPE", "npm_config_store_dir", "pnpm_config_store_dir", "pnpm_config_package_import_method"]);
         // Listed, a setting reaches the step; a secret never does.
         let listed = " NODE_OPTIONS, AVP_CHECK_SLOTS,AVP_TOKEN,TRAME_TOKEN,AWS_SECRET_ACCESS_KEY,GH_TOKEN,GITHUB_TOKEN,ANTHROPIC_API_KEY,OPENAI_API_KEY,CLAUDE_CODE_OAUTH_TOKEN,";
-        assert_eq!(names(listed), ["PATH", "HOME", "LC_CTYPE", "npm_config_store_dir", "AVP_CHECK_SLOTS", "NODE_OPTIONS"]);
+        assert_eq!(names(listed), ["PATH", "HOME", "LC_CTYPE", "npm_config_store_dir", "pnpm_config_store_dir", "pnpm_config_package_import_method", "AVP_CHECK_SLOTS", "NODE_OPTIONS"]);
         // What AVP_DEPLOY_ENV lists is the deploy's, even when AVP_PROOF_ENV lists it too; what a
         // build needs stays.
         let step = step_env(vars(), "NODE_OPTIONS,DATABASE_URL", " DATABASE_URL,PATH").into_iter().map(|(k, _)| k.into_string().unwrap()).collect::<Vec<_>>();
-        assert_eq!(step, ["PATH", "HOME", "LC_CTYPE", "npm_config_store_dir", "NODE_OPTIONS"]);
+        assert_eq!(step, ["PATH", "HOME", "LC_CTYPE", "npm_config_store_dir", "pnpm_config_store_dir", "pnpm_config_package_import_method", "NODE_OPTIONS"]);
     }
 
     #[test]
