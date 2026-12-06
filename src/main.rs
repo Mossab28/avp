@@ -901,10 +901,28 @@ fn versioned_files(dir: &Path) -> Result<std::collections::BTreeMap<String, (Str
     view::scan(dir, &Default::default(), &mut Default::default())
 }
 
+/// Files asked about and sent at once by `upload_dir`. One after the other, a round trip each, a
+/// 6,211-file tree took 27 s to become a repo (Murmell's sub-agent lines, 06/12/2026).
+const UPLOADERS: usize = 16;
+
 fn upload_dir(client: &Client, repo: &str, dir: &Path) -> Result<Vec<ImportEntry>> {
-    let files = versioned_files(dir)?;
+    let files: Vec<(String, (String, u32))> = versioned_files(dir)?.into_iter().collect();
+    let chunk = files.len().div_ceil(UPLOADERS).max(1);
+    let parts: Vec<Result<Vec<ImportEntry>>> = std::thread::scope(|s| {
+        let running: Vec<_> = files.chunks(chunk).map(|part| s.spawn(move || upload_files(client, repo, dir, part))).collect();
+        running.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow!("an upload thread stopped")))).collect()
+    });
     let mut entries = Vec::with_capacity(files.len());
-    for (path, (mut hash, mode)) in files {
+    for part in parts {
+        entries.extend(part?);
+    }
+    Ok(entries)
+}
+
+fn upload_files(client: &Client, repo: &str, dir: &Path, files: &[(String, (String, u32))]) -> Result<Vec<ImportEntry>> {
+    let mut entries = Vec::with_capacity(files.len());
+    for (path, (hash, mode)) in files {
+        let (path, mut hash, mode) = (path.clone(), hash.clone(), *mode);
         if !client.has_object(repo, &hash)? {
             // The tree names what was sent: a file that changed since it was hashed (a live
             // database, a log) is taken as it is read now, not left pointing at a blob never sent.
